@@ -54,46 +54,118 @@ pub enum Pricing {
     NetDebit(decimal.Decimal),
     /// the least to receive for a spread.
     NetCredit(decimal.Decimal),
+    /// a stop that follows the price at a distance while it moves in your favor.
+    TrailingStop { by: Offset, from: Basis = .Bid },
+    /// the closing auction. for the normal session and the day only.
+    MarketOnClose,
+    /// the closing auction, at this price or better. for the normal session and the day only.
+    LimitOnClose(decimal.Decimal),
 }
+
+/// how far a trailing stop stays behind.
+@derive(Copy, std.Eq, std.Show)
+pub enum Offset {
+    Dollars(decimal.Decimal),
+    /// `2.5` is two and a half percent.
+    Percent(decimal.Decimal),
+    Ticks(u64),
+}
+
+/// the price a trailing stop follows.
+@derive(Copy, std.Eq, std.Show)
+pub enum Basis { Bid, Ask, Last, Mark }
 
 @derive(Copy, std.Eq, std.Show)
 pub enum Session { Normal, Morning, Evening, Seamless }
 
 @derive(Copy, std.Eq, std.Show)
-pub enum Lasts { Day, UntilCanceled, FillOrKill }
+pub enum Lasts { Day, UntilCanceled, FillOrKill, ImmediateOrCancel, EndOfWeek, EndOfMonth }
 
-/// an order to preview or place.
+/// a single order: what to trade, at what price, when and for how long.
 @derive(std.Eq, std.Show)
-pub struct NewOrder {
+pub struct Ticket {
     pub legs: Vec<Leg>,
     pub pricing: Pricing,
     pub session: Session = .Normal,
     pub lasts: Lasts = .Day,
 }
 
-/// an order for a single stock or option.
-pub fn NewOrder.single(side: Side, quantity: u64, symbol: str, pricing: Pricing) -> NewOrder {
-    NewOrder { legs: [Leg { side, quantity, symbol: symbol.clone() }], pricing }
+/// a ticket for a single stock or option.
+pub fn Ticket.single(side: Side, quantity: u64, symbol: str, pricing: Pricing) -> Ticket {
+    Ticket { legs: [Leg { side, quantity, symbol: symbol.clone() }], pricing }
 }
 
-/// refuses an order that cannot mean what was intended. schwab checks the rest.
-pub fn NewOrder.validate(o: NewOrder) fails { Error } {
-    if o.legs.is_empty() { fail .BadOrder("the order has no legs") }
-    for leg in o.legs {
+priv fn Ticket.validate(t: Ticket) fails { Error } {
+    if t.legs.is_empty() { fail .BadOrder("the order has no legs") }
+    for leg in t.legs {
         if leg.quantity == 0 { fail .BadOrder("${leg.symbol}: quantity is zero") }
         if leg.symbol.is_empty() { fail .BadOrder("a leg has no symbol") }
         if leg.side.is_option() != (leg.symbol.len() == 21) {
             fail .BadOrder("${leg.symbol}: ${leg.side.wire_name()} does not fit this kind of symbol")
         }
     }
-    let prices: Vec<decimal.Decimal> = match o.pricing {
-        .Market => [],
-        .Limit(p) | .Stop(p) | .NetDebit(p) | .NetCredit(p) => [p],
+    let prices: Vec<decimal.Decimal> = match t.pricing {
+        .Market | .MarketOnClose | .TrailingStop { .. } => [],
+        .Limit(p) | .Stop(p) | .NetDebit(p) | .NetCredit(p) | .LimitOnClose(p) => [p],
         .StopLimit { stop, limit } => [stop, limit],
     }
     for p in prices { if !p.is_positive() { fail .BadOrder("the price must be above zero") } }
-    let is_net = o.pricing is .NetDebit(_) | .NetCredit(_)
-    if is_net != (o.legs.len() > 1) { fail .BadOrder("net prices are for orders with several legs, and only those") }
+    if t.pricing is .TrailingStop { by, .. } { by.validate()? }
+    let on_close = t.pricing is .MarketOnClose | .LimitOnClose(_)
+    if on_close && (t.session != .Normal || t.lasts != .Day) {
+        fail .BadOrder("an order at the close is for the normal session and the day only")
+    }
+    let is_net = t.pricing is .NetDebit(_) | .NetCredit(_)
+    if is_net != (t.legs.len() > 1) { fail .BadOrder("net prices are for orders with several legs, and only those") }
+}
+
+priv fn Offset.validate(o: Offset) fails { Error } {
+    let ok = match o {
+        .Dollars(d) => d.is_positive(),
+        .Percent(p) => p.is_positive() && p < decimal.Decimal.from_i64(100),
+        .Ticks(n) => n > 0,
+    }
+    if !ok { fail .BadOrder("a trailing stop needs a distance above zero, and below 100 percent") }
+}
+
+/// what to preview or place: one order, or several that depend on each other.
+///
+/// a group is sent as one request, so it is accepted or refused as a whole.
+@derive(std.Eq, std.Show)
+pub enum NewOrder {
+    Single(Ticket),
+    /// exactly two orders, both live. when one fills, schwab cancels the other.
+    OneCancelsOther(Vec<NewOrder>),
+    /// schwab sends `then` once `first` fills.
+    Trigger { first: Ticket, then: Vec<NewOrder> },
+}
+
+/// an order for a single stock or option.
+pub fn NewOrder.single(side: Side, quantity: u64, symbol: str, pricing: Pricing) -> NewOrder {
+    .Single(Ticket.single(side, quantity, symbol, pricing))
+}
+
+/// once `entry` fills, `target` and `stop` go live, and whichever fills first cancels the other.
+///
+/// nothing checks that they close what `entry` opens, so preview it.
+pub fn NewOrder.bracket(move entry: Ticket, move target: Ticket, move stop: Ticket) -> NewOrder {
+    .Trigger { first: entry, then: [.OneCancelsOther([.Single(target), .Single(stop)])] }
+}
+
+/// refuses an order that cannot mean what was intended. schwab checks the rest.
+pub fn NewOrder.validate(o: NewOrder) fails { Error } {
+    match o {
+        .Single(t) => t.validate()?,
+        .OneCancelsOther(pair) => {
+            if pair.len() != 2 { fail .BadOrder("one cancels other takes exactly two orders") }
+            for x in pair { x.validate()? }
+        },
+        .Trigger { first, then } => {
+            if then.is_empty() { fail .BadOrder("the first order triggers nothing") }
+            first.validate()?
+            for x in then { x.validate()? }
+        },
+    }
 }
 
 @derive(std.Json)
@@ -107,30 +179,78 @@ priv struct WireLeg { instruction: str, quantity: u64, instrument: WireInstrumen
 @derive(std.Json)
 @std.Json(rename_all: "camelCase")
 priv struct WireOrder {
-    order_type: str,
-    session: str,
-    duration: str,
+    // a pair has no type, session, duration or legs of its own.
+    @std.Json(omit_empty)
+    order_type: Option<str>,
+    @std.Json(omit_empty)
+    session: Option<str>,
+    @std.Json(omit_empty)
+    duration: Option<str>,
     order_strategy_type: str,
     // decimals are encoded as strings, which schwab accepts and which cannot be rounded on the way.
     @std.Json(omit_empty)
     price: Option<decimal.Decimal>,
     @std.Json(omit_empty)
     stop_price: Option<decimal.Decimal>,
+    @std.Json(omit_empty)
+    stop_price_link_basis: Option<str>,
+    @std.Json(omit_empty)
+    stop_price_link_type: Option<str>,
+    @std.Json(omit_empty)
+    stop_price_offset: Option<decimal.Decimal>,
+    @std.Json(omit_empty)
     order_leg_collection: Vec<WireLeg>,
+    @std.Json(omit_empty)
+    child_order_strategies: Vec<WireOrder>,
 }
 
-priv fn order_json(o: NewOrder) -> str {
-    let (order_type, price, stop_price): (str, Option<decimal.Decimal>, Option<decimal.Decimal>) = match o.pricing {
-        .Market => ("MARKET", .None, .None),
-        .Limit(p) => ("LIMIT", .Some(p), .None),
-        .Stop(p) => ("STOP", .None, .Some(p)),
-        .StopLimit { stop, limit } => ("STOP_LIMIT", .Some(limit), .Some(stop)),
-        .NetDebit(p) => ("NET_DEBIT", .Some(p), .None),
-        .NetCredit(p) => ("NET_CREDIT", .Some(p), .None),
+/// an order with nothing filled in but its strategy.
+priv fn WireOrder.empty(strategy: str) -> WireOrder {
+    WireOrder {
+        order_type: .None,
+        session: .None,
+        duration: .None,
+        order_strategy_type: strategy.clone(),
+        price: .None,
+        stop_price: .None,
+        stop_price_link_basis: .None,
+        stop_price_link_type: .None,
+        stop_price_offset: .None,
+        order_leg_collection: [],
+        child_order_strategies: [],
     }
-    let legs: Vec<WireLeg> = []
-    for leg in o.legs {
-        legs.push(WireLeg {
+}
+
+priv fn Ticket.wire(t: Ticket, strategy: str) -> WireOrder {
+    let out = WireOrder.empty(strategy)
+    let order_type: str = match t.pricing {
+        .Market => "MARKET",
+        .Limit(p) => { out.price = .Some(p); "LIMIT" },
+        .Stop(p) => { out.stop_price = .Some(p); "STOP" },
+        .StopLimit { stop, limit } => { out.price = .Some(limit); out.stop_price = .Some(stop); "STOP_LIMIT" },
+        .NetDebit(p) => { out.price = .Some(p); "NET_DEBIT" },
+        .NetCredit(p) => { out.price = .Some(p); "NET_CREDIT" },
+        .TrailingStop { by, from } => { out.trail(by, from); "TRAILING_STOP" },
+        .MarketOnClose => "MARKET_ON_CLOSE",
+        .LimitOnClose(p) => { out.price = .Some(p); "LIMIT_ON_CLOSE" },
+    }
+    out.order_type = .Some(order_type)
+    out.session = .Some(match t.session {
+        .Normal => "NORMAL",
+        .Morning => "AM",
+        .Evening => "PM",
+        .Seamless => "SEAMLESS",
+    })
+    out.duration = .Some(match t.lasts {
+        .Day => "DAY",
+        .UntilCanceled => "GOOD_TILL_CANCEL",
+        .FillOrKill => "FILL_OR_KILL",
+        .ImmediateOrCancel => "IMMEDIATE_OR_CANCEL",
+        .EndOfWeek => "END_OF_WEEK",
+        .EndOfMonth => "END_OF_MONTH",
+    })
+    for leg in t.legs {
+        out.order_leg_collection.push(WireLeg {
             instruction: leg.side.wire_name(),
             quantity: leg.quantity,
             instrument: WireInstrument {
@@ -139,25 +259,42 @@ priv fn order_json(o: NewOrder) -> str {
             },
         })
     }
-    std.json.encode(WireOrder {
-        order_type,
-        session: match o.session {
-            .Normal => "NORMAL",
-            .Morning => "AM",
-            .Evening => "PM",
-            .Seamless => "SEAMLESS",
-        },
-        duration: match o.lasts {
-            .Day => "DAY",
-            .UntilCanceled => "GOOD_TILL_CANCEL",
-            .FillOrKill => "FILL_OR_KILL",
-        },
-        order_strategy_type: "SINGLE",
-        price,
-        stop_price,
-        order_leg_collection: legs,
-    })
+    out
 }
+
+priv fn WireOrder.trail(mut w: WireOrder, by: Offset, from: Basis) {
+    w.stop_price_link_basis = .Some(match from {
+        .Bid => "BID",
+        .Ask => "ASK",
+        .Last => "LAST",
+        .Mark => "MARK",
+    })
+    let (kind, distance): (str, decimal.Decimal) = match by {
+        .Dollars(d) => ("VALUE", d),
+        .Percent(p) => ("PERCENT", p),
+        .Ticks(n) => ("TICK", decimal.Decimal.from_u64(n)),
+    }
+    w.stop_price_link_type = .Some(kind)
+    w.stop_price_offset = .Some(distance)
+}
+
+priv fn NewOrder.wire(o: NewOrder) -> WireOrder {
+    match o {
+        .Single(t) => t.wire("SINGLE"),
+        .OneCancelsOther(pair) => {
+            let out = WireOrder.empty("OCO")
+            for x in pair { out.child_order_strategies.push(x.wire()) }
+            out
+        },
+        .Trigger { first, then } => {
+            let out = first.wire("TRIGGER")
+            for x in then { out.child_order_strategies.push(x.wire()) }
+            out
+        },
+    }
+}
+
+priv fn order_json(o: NewOrder) -> str { std.json.encode(o.wire()) }
 
 /// whether a failed request certainly never reached schwab.
 priv fn never_sent(e: http.ClientError) -> bool {
@@ -259,7 +396,8 @@ pub fn Client.preview_order(mut c: Client, hash: str, order: NewOrder) -> Previe
 }
 
 /// **places a real order.** returns its id, or `None` if schwab accepted it without giving one, as it
-/// does for some orders that fill at once.
+/// does for some orders that fill at once. a group has the id of its outermost order, and the others
+/// are in [[Order]]'s `children`.
 ///
 /// the request is sent once and never retried. on `OrderUncertain`, look at [[Client.orders]] before
 /// doing anything else.
