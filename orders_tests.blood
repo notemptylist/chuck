@@ -21,26 +21,95 @@ test "stop and limit prices are not swapped" {
 }
 
 test "an option spread is sent leg by leg" {
-    let o = NewOrder {
+    let o: NewOrder = .Single(Ticket {
         legs: [
             Leg { side: .BuyToOpen, quantity: 2, symbol: "XYZ   240315P00045000" },
             Leg { side: .SellToOpen, quantity: 2, symbol: "XYZ   240315P00043000" },
         ],
         pricing: .NetDebit(dec("0.10")?),
         lasts: .UntilCanceled,
-    }
+    })
     o.validate()?
     let json = order_json(o)
     assert json.contains(r#""orderType":"NET_DEBIT""#) && json.contains(r#""duration":"GOOD_TILL_CANCEL""#)
     assert json.contains(r#"{"instruction":"SELL_TO_OPEN","quantity":2,"instrument":{"symbol":"XYZ   240315P00043000","assetType":"OPTION"}}"#)
 }
 
+/// the json of one stock order, with `rest` between its strategy and its legs.
+priv fn stock_json(kind: str, lasts: str, strategy: str, rest: str, side: str, quantity: u64) -> str {
+    "{\"orderType\":\"$kind\",\"session\":\"NORMAL\",\"duration\":\"$lasts\",\"orderStrategyType\":\"$strategy\",$rest\"orderLegCollection\":[{\"instruction\":\"$side\",\"quantity\":$quantity,\"instrument\":{\"symbol\":\"XYZ\",\"assetType\":\"EQUITY\"}}]}"
+}
+
+// the next four follow the samples in schwab's order guide.
+
+test "one order triggers another" {
+    let o: NewOrder = .Trigger {
+        first: Ticket.single(.Buy, 10, "XYZ", .Limit(dec("34.97")?)),
+        then: [NewOrder.single(.Sell, 10, "XYZ", .Limit(dec("42.03")?))],
+    }
+    o.validate()?
+    let first = stock_json("LIMIT", "DAY", "TRIGGER", r#""price":"34.97","#, "BUY", 10)
+    let second = stock_json("LIMIT", "DAY", "SINGLE", r#""price":"42.03","#, "SELL", 10)
+    assert order_json(o) == "${first[0..first.len() - 1]},\"childOrderStrategies\":[$second]}"
+}
+
+test "one order cancels the other" {
+    let o: NewOrder = .OneCancelsOther([
+        NewOrder.single(.Sell, 2, "XYZ", .Limit(dec("45.97")?)),
+        NewOrder.single(.Sell, 2, "XYZ", .StopLimit { stop: dec("37.03")?, limit: dec("37.00")? }),
+    ])
+    o.validate()?
+    let a = stock_json("LIMIT", "DAY", "SINGLE", r#""price":"45.97","#, "SELL", 2)
+    let b = stock_json("STOP_LIMIT", "DAY", "SINGLE", r#""price":"37.00","stopPrice":"37.03","#, "SELL", 2)
+    assert order_json(o) == "{\"orderStrategyType\":\"OCO\",\"childOrderStrategies\":[$a,$b]}"
+}
+
+test "a bracket triggers a pair" {
+    let o = NewOrder.bracket(
+        Ticket.single(.Buy, 5, "XYZ", .Limit(dec("14.97")?)),
+        Ticket { lasts: .UntilCanceled, ..Ticket.single(.Sell, 5, "XYZ", .Limit(dec("15.27")?)) },
+        Ticket { lasts: .UntilCanceled, ..Ticket.single(.Sell, 5, "XYZ", .Stop(dec("11.27")?)) },
+    )
+    o.validate()?
+    let entry = stock_json("LIMIT", "DAY", "TRIGGER", r#""price":"14.97","#, "BUY", 5)
+    let target = stock_json("LIMIT", "GOOD_TILL_CANCEL", "SINGLE", r#""price":"15.27","#, "SELL", 5)
+    let stop = stock_json("STOP", "GOOD_TILL_CANCEL", "SINGLE", r#""stopPrice":"11.27","#, "SELL", 5)
+    assert order_json(o) ==
+        "${entry[0..entry.len() - 1]},\"childOrderStrategies\":[{\"orderStrategyType\":\"OCO\",\"childOrderStrategies\":[$target,$stop]}]}"
+}
+
+test "a trailing stop sends its offset and no price" {
+    let o = NewOrder.single(.Sell, 10, "XYZ", .TrailingStop { by: .Dollars(dec("10")?) })
+    o.validate()?
+    assert order_json(o) == stock_json(
+        "TRAILING_STOP",
+        "DAY",
+        "SINGLE",
+        r#""stopPriceLinkBasis":"BID","stopPriceLinkType":"VALUE","stopPriceOffset":"10","#,
+        "SELL",
+        10,
+    )
+    let percent = order_json(NewOrder.single(.Sell, 1, "XYZ", .TrailingStop { by: .Percent(dec("2.5")?), from: .Last }))
+    assert percent.contains(r#""stopPriceLinkBasis":"LAST","stopPriceLinkType":"PERCENT","stopPriceOffset":"2.5""#)
+}
+
+test "orders at the close" {
+    let market = NewOrder.single(.Buy, 1, "XYZ", .MarketOnClose)
+    market.validate()?
+    assert order_json(market) == stock_json("MARKET_ON_CLOSE", "DAY", "SINGLE", "", "BUY", 1)
+    let limit = NewOrder.single(.Buy, 1, "XYZ", .LimitOnClose(dec("9.50")?))
+    limit.validate()?
+    assert order_json(limit) == stock_json("LIMIT_ON_CLOSE", "DAY", "SINGLE", r#""price":"9.50","#, "BUY", 1)
+}
+
 test "nonsense orders are refused before anything is sent" {
     provide { http.Client.Stub(.empty()), std.sys.Clock.Test, std.sys.MemFs } {
         let c = signed_in()?
         let limit: Pricing = .Limit(dec("1")?)
+        let good = NewOrder.single(.Sell, 1, "AMD", limit)
+        good.validate()?
         let bad: Vec<NewOrder> = [
-            NewOrder { legs: [], pricing: .Market },
+            .Single(Ticket { legs: [], pricing: .Market }),
             NewOrder.single(.Buy, 0, "AMD", limit),
             NewOrder.single(.Buy, 1, "", limit),
             NewOrder.single(.Buy, 1, "AMD", .Limit(dec("0")?)),
@@ -49,6 +118,24 @@ test "nonsense orders are refused before anything is sent" {
             NewOrder.single(.Buy, 1, "AAPL  240517P00190000", limit),
             NewOrder.single(.BuyToOpen, 1, "AAPL", limit),
             NewOrder.single(.Buy, 1, "AMD", .NetDebit(dec("1")?)),
+            // a pair is exactly two orders.
+            .OneCancelsOther([]),
+            .OneCancelsOther([good.clone()]),
+            .OneCancelsOther([good.clone(), good.clone(), good.clone()]),
+            .Trigger { first: Ticket.single(.Buy, 1, "AMD", limit), then: [] },
+            // one bad order spoils the group, however deep it is.
+            .Trigger { first: Ticket.single(.Buy, 0, "AMD", limit), then: [good.clone()] },
+            NewOrder.bracket(
+                Ticket.single(.Buy, 1, "AMD", limit),
+                Ticket.single(.Sell, 1, "AMD", limit),
+                Ticket.single(.Sell, 0, "AMD", limit),
+            ),
+            NewOrder.single(.Sell, 1, "AMD", .TrailingStop { by: .Dollars(dec("0")?) }),
+            NewOrder.single(.Sell, 1, "AMD", .TrailingStop { by: .Percent(dec("-1")?) }),
+            NewOrder.single(.Sell, 1, "AMD", .TrailingStop { by: .Percent(dec("100")?) }),
+            NewOrder.single(.Buy, 1, "AMD", .LimitOnClose(dec("0")?)),
+            .Single(Ticket { session: .Evening, ..Ticket.single(.Buy, 1, "AMD", .MarketOnClose) }),
+            .Single(Ticket { lasts: .UntilCanceled, ..Ticket.single(.Buy, 1, "AMD", .LimitOnClose(dec("1")?)) }),
         ]
         for o in bad { assert (try c.place_order("H", o)) is .Err(.BadOrder(_)) }
         assert http.ClientStubCtrl.request_count() == 0
@@ -78,7 +165,9 @@ test "an accepted order without an address has no id" {
 test "a lost reply is uncertain and is never sent again" {
     provide { http.Client.Stub(.empty()), std.sys.Clock.Test, std.sys.MemFs } {
         let c = signed_in()?
-        let order = NewOrder.single(.Buy, 1, "INTC", .Market)
+        let one = Ticket.single(.Sell, 1, "INTC", .Market)
+        // a group is one request too.
+        let order = NewOrder.bracket(Ticket.single(.Buy, 1, "INTC", .Market), one.clone(), one.clone())
         let failures: Vec<http.RequestError> = [
             .Timeout { phase: .Header }, .Timeout { phase: .Total }, .Transport { detail: "reset" }, .BodyRead { detail: "cut" }, .Cancelled,
         ]
@@ -148,4 +237,21 @@ test "orders decode, with nested children" {
         assert http.ClientStubCtrl.requests()[0].url.ends_with(
             "?fromEnteredTime=1970-01-01T00%3A00%3A00.000Z&toEnteredTime=2025-12-07T04%3A33%3A04.668Z")
     }
+}
+
+// the next two replies are schwab's own, shortened.
+
+test "a preview of a pair has warnings but no value" {
+    let p = parse_preview(r#"{"orderId":0,"orderValidationResult":{"warns":[{"activityMessage":"it becomes a Market order.","originalSeverity":"WARN"}]},"commissionAndFee":{}}"#)?
+    assert p.rejects.is_empty() && p.warnings == ["it becomes a Market order."]
+    assert p.order_value is .None && p.commission is .None
+}
+
+test "a preview of a bracket has the value of its entry" {
+    let p = parse_preview(r#"{"orderId":0,"orderStrategy":{"advancedOrderType":"OTOCO","orderBalance":{"orderValue":337.23,"projectedCommission":0.0},"orderStrategyType":"TRIGGER","status":"ACCEPTED"},"orderValidationResult":{"warns":[]}}"#)?
+    assert p.rejects.is_empty() && p.order_value == .Some(dec("337.23")?)
+}
+
+test "a preview without a verdict is not taken for a yes" {
+    assert (try parse_preview(r#"{"orderId":0}"#)) is .Err(_)
 }

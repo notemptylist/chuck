@@ -6,8 +6,11 @@
 ///     blood run quotes_example.main -- watch AAPL MSFT
 ///     blood run quotes_example.main -- orders
 ///     blood run quotes_example.main -- preview buy 1 AAPL 10.00
+///     blood run quotes_example.main -- probe AAPL 200.00 300.00
 ///
 /// `preview` asks schwab to check a limit order without placing it.
+///
+/// `probe` does the same for one share with trailing stops, closing orders and groups. give it a price below the market and one above.
 ///
 /// set SCHWAB_CALLBACK_URL if the app is not registered with https://127.0.0.1.
 namespace quotes_example
@@ -90,19 +93,66 @@ priv fn preview(mut client: chuck.Client, args: [str])
     let count = std.num.parse_u64(args[1]) catch { _ => fail Usage { message: "bad count: ${args[1]}" } }
     let price = decimal.Decimal.parse_exact(args[3]) catch { _ => fail Usage { message: "bad price: ${args[3]}" } }
     let order = chuck.NewOrder.single(side, count, args[2], .Limit(price))
-    let p = client.preview_order(first_account(mut client)?, order)?
+    show_preview(client.preview_order(first_account(mut client)?, order)?)?
+    std.sys.Stdio.eprintln("nothing was placed.")
+}
+
+priv fn show_preview(p: chuck.Preview) needs { std.sys.Stdio } fails { std.sys.IoError } {
     if p.order_value is .Some(v) { std.sys.Stdio.write_out("value $v\n")? }
     if p.commission is .Some(v) { std.sys.Stdio.write_out("commission $v\n")? }
     for w in p.warnings { std.sys.Stdio.write_out("warning: $w\n")? }
     for r in p.rejects { std.sys.Stdio.write_out("would be rejected: $r\n")? }
     if p.rejects.is_empty() { std.sys.Stdio.write_out("would be accepted\n")? }
+}
+
+/// previews one share with each of the less common kinds of order.
+priv fn probe(mut client: chuck.Client, args: [str])
+    needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { Usage, chuck.Error, std.sys.IoError } {
+    if args.len != 3 { fail Usage { message: "usage: probe SYMBOL LOW HIGH" } }
+    let symbol = args[0]
+    let low = decimal.Decimal.parse_exact(args[1]) catch { _ => fail Usage { message: "bad price: ${args[1]}" } }
+    let high = decimal.Decimal.parse_exact(args[2]) catch { _ => fail Usage { message: "bad price: ${args[2]}" } }
+    let one = decimal.Decimal.from_i64(1)
+    let buy: chuck.Ticket = chuck.Ticket.single(.Buy, 1, symbol, .Limit(low))
+    let cases: Vec<(str, chuck.NewOrder)> = [
+        ("trailing stop, dollars", chuck.NewOrder.single(.Buy, 1, symbol, .TrailingStop { by: .Dollars(one) })),
+        ("trailing stop, percent", chuck.NewOrder.single(.Buy, 1, symbol, .TrailingStop { by: .Percent(one) })),
+        ("market on close", chuck.NewOrder.single(.Buy, 1, symbol, .MarketOnClose)),
+        ("limit on close", chuck.NewOrder.single(.Buy, 1, symbol, .LimitOnClose(low))),
+        ("one cancels other", .OneCancelsOther([
+            .Single(buy.clone()),
+            chuck.NewOrder.single(.Buy, 1, symbol, .Stop(high)),
+        ])),
+        ("bracket", chuck.NewOrder.bracket(
+            chuck.Ticket.single(.Buy, 1, symbol, .Market),
+            chuck.Ticket.single(.Sell, 1, symbol, .Limit(high)),
+            chuck.Ticket.single(.Sell, 1, symbol, .Stop(low)),
+        )),
+    ]
+    let hash = first_account(mut client)?
+    for c in cases {
+        std.sys.Stdio.write_out("\n${c.0}\n")?
+        let p = client.preview_order(hash, c.1) catch {
+            // schwab turning one kind down should not hide the others.
+            chuck.Error.Api { status, body } => {
+                std.sys.Stdio.write_out("schwab answered $status: $body\n")?
+                continue
+            },
+            chuck.Error.BadReply(why) => {
+                std.sys.Stdio.write_out("unexpected reply: $why\n")?
+                continue
+            },
+            e => fail e,
+        }
+        show_preview(p)?
+    }
     std.sys.Stdio.eprintln("nothing was placed.")
 }
 
 priv fn run(args: [str])
     needs { http.Client, http.HostLookup, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots, tls.Tls }
     fails { Usage, chuck.Error, std.sys.IoError, std.Malformed } {
-    if args.len == 0 { fail Usage { message: "usage: login | SYMBOL... | watch SYMBOL... | orders | preview buy|sell COUNT SYMBOL PRICE" } }
+    if args.len == 0 { fail Usage { message: "usage: login | SYMBOL... | watch SYMBOL... | orders | preview buy|sell COUNT SYMBOL PRICE | probe SYMBOL LOW HIGH" } }
     let config = load_config()?
     if args[0] == "login" {
         std.sys.Stdio.eprintln("open this page and approve the app:\n\n${chuck.authorize_url(config)}\n")
@@ -115,6 +165,7 @@ priv fn run(args: [str])
     if args[0] == "watch" { return watch(mut client, args[1..args.len])? }
     if args[0] == "orders" { return list_orders(mut client)? }
     if args[0] == "preview" { return preview(mut client, args[1..args.len])? }
+    if args[0] == "probe" { return probe(mut client, args[1..args.len])? }
     let quotes = client.quotes(args)?
     for q in quotes.found {
         std.sys.Stdio.write_out("${q.symbol}  last ${show(q.prices.last_price)}  bid ${show(q.prices.bid_price)}  ask ${show(q.prices.ask_price)}\n")?
