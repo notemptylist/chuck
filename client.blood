@@ -1,0 +1,97 @@
+namespace chuck
+
+priv const API: str = "https://api.schwabapi.com"
+
+/// a signed-in connection to schwab. it renews its access token by itself.
+pub struct Client {
+    priv config: Config,
+    priv tokens: Tokens,
+}
+
+/// finishes a login. `callback` is the whole url the browser landed on after the user approved.
+///
+/// the code in it expires within about 30 seconds and works only once. this replaces any tokens
+/// already in the token file.
+pub fn login(move config: Config, callback: str) -> Client
+    needs { http.Client, std.sys.Clock, std.sys.Fs } fails { Error } {
+    config.validate()?
+    let code = code_from_callback(callback)?
+    let form = "grant_type=authorization_code&code=${encoded(code)}&redirect_uri=${encoded(config.callback_url)}"
+    let asked = now_s()
+    let reply = request_tokens(config, form)?
+    let refresh = reply.refresh_token.clone() ?? fail .BadReply("login returned no refresh token")
+    let tokens = Tokens {
+        access: reply.access_token.clone(),
+        refresh,
+        access_expires: asked + reply.expires_in,
+        refresh_expires: asked + REFRESH_LIFE_S,
+    }
+    let lock = lock_tokens(config.token_file)?
+    defer lock.release()
+    save_tokens(config.token_file, tokens)?
+    Client { config, tokens }
+}
+
+/// resumes the login saved in the token file. fails `LoginRequired` if there is none, or it ended.
+pub fn Client.open(move config: Config) -> Client needs { std.sys.Clock, std.sys.Fs } fails { Error } {
+    config.validate()?
+    let .Some(tokens) = load_tokens(config.token_file)? else { fail .LoginRequired }
+    if tokens.refresh_expires <= now_s() { fail .LoginRequired }
+    Client { config, tokens }
+}
+
+/// seconds until the user must log in again. warn them before it reaches zero.
+pub fn Client.login_expires_in(c: Client) -> i64 needs { std.sys.Clock } {
+    c.tokens.refresh_expires - now_s()
+}
+
+priv fn lock_tokens(path: str) -> std.sys.Fs.Lock needs { std.sys.Clock, std.sys.Fs } fails { Error } {
+    std.sys.Fs.lock_path_within(path, std.time.seconds(LOCK_WAIT_S)) catch { e => fail .Storage("$e") }
+}
+
+priv fn is_fresh(t: Tokens) -> bool needs { std.sys.Clock } { t.access_expires - now_s() > REFRESH_EARLY_S }
+
+/// makes sure the access token is good for the next request.
+///
+/// the lock covers the whole exchange, so processes sharing a token file refresh one at a time and
+/// the later ones pick up what the first one saved.
+priv fn Client.refresh_if_due(mut c: Client) needs { http.Client, std.sys.Clock, std.sys.Fs } fails { Error } {
+    if is_fresh(c.tokens) { return }
+    let lock = lock_tokens(c.config.token_file)?
+    defer lock.release()
+    if load_tokens(c.config.token_file)? is .Some(saved) { c.tokens = saved }
+    if is_fresh(c.tokens) { return }
+    let asked = now_s()
+    if c.tokens.refresh_expires <= asked { fail .LoginRequired }
+    let reply = request_tokens(c.config, "grant_type=refresh_token&refresh_token=${encoded(c.tokens.refresh)}")?
+    c.tokens.access = reply.access_token.clone()
+    c.tokens.access_expires = asked + reply.expires_in
+    if reply.refresh_token is .Some(r) { c.tokens.refresh = r.clone() }
+    save_tokens(c.config.token_file, c.tokens)?
+}
+
+/// what a failed response says, for an error message.
+priv fn body_text(res: http.ClientResponse) -> str {
+    std.text.from_utf8_slice(res.bytes()) catch { std.Malformed { .. } => "(body is not text)" }
+}
+
+/// sends an authorized GET and returns the body. retries dropped connections, 429 and 5xx.
+///
+/// `path` starts with `/` and is already url-encoded. use it for endpoints chuck does not wrap yet.
+pub fn Client.get_raw(mut c: Client, path: str) -> str
+    needs { http.Client, std.sys.Clock, std.sys.Fs } fails { Error } {
+    c.refresh_if_due()?
+    let req = http.ClientRequest.get("$API$path").with_bearer(c.tokens.access) catch {
+        _ => fail .BadReply("schwab issued an unusable access token"),
+    }
+    let retry = http.RetryConfig.backoff(http.BackoffOptions { attempts: 4, base_ms: 500 })
+    let res = http.execute_with_retry(req, move retry) catch { e => fail .Network(e.describe()) }
+    if !res.is_ok() { fail .Api { status: res.status, body: body_text(res) } }
+    res.text() catch { _ => fail .BadReply("$path: not utf-8") }
+}
+
+priv fn get_json<T: std.Json>(mut c: Client, path: str) -> T
+    needs { http.Client, std.sys.Clock, std.sys.Fs } fails { Error } {
+    let text = c.get_raw(path)?
+    std.json.decode<T>(text) catch { e => fail .BadReply("$path: ${e.format()}") }
+}

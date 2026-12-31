@@ -1,0 +1,13 @@
+/// signs in to schwab and prints prices.
+Package {
+    name: "quotes-example"
+    version: "0.1.0"
+    entry: "quotes_example.main"
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    deps: [
+        Dep { name: "chuck", source: .Workspace, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "http", source: .Git { url: "https://github.com/anomalyco/blood.git", rev: "942f98872737b49d7d35b4d5e4c5cbd0efe996b6", path: "pkg/http" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "tls", source: .Git { url: "https://github.com/anomalyco/blood.git", rev: "942f98872737b49d7d35b4d5e4c5cbd0efe996b6", path: "pkg/tls" }, caps: [.Fs] }
+        Dep { name: "tls.awslc", source: .Git { url: "https://github.com/anomalyco/blood.git", rev: "942f98872737b49d7d35b4d5e4c5cbd0efe996b6", path: "pkg/tls/awslc" }, caps: [.Fs, .Random], allow_ffi: true }
+    ]
+}

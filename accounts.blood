@@ -1,0 +1,91 @@
+namespace chuck
+
+/// an account number and the hash that stands for it in every other call.
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(rename_all: "camelCase")
+pub struct AccountId {
+    pub account_number: str,
+    pub hash_value: str,
+}
+
+/// one account. fields schwab leaves out for the account's type are `None`.
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(rename_all: "camelCase")
+pub struct Account {
+    @std.Json(rename: "type")
+    pub kind: str,
+    pub account_number: str,
+    pub is_day_trader: Option<bool>,
+    pub current_balances: Option<Balances>,
+    /// filled only when positions were asked for.
+    pub positions: Vec<Position> = [],
+}
+
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(rename_all: "camelCase")
+pub struct Balances {
+    pub cash_balance: Option<f64>,
+    pub liquidation_value: Option<f64>,
+    pub buying_power: Option<f64>,
+    pub equity: Option<f64>,
+    /// what a cash account can spend. such accounts have no `buying_power` or `equity`.
+    pub cash_available_for_trading: Option<f64>,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(rename_all: "camelCase")
+pub struct Position {
+    pub instrument: Instrument,
+    pub long_quantity: f64 = 0.0,
+    pub short_quantity: f64 = 0.0,
+    pub average_price: Option<f64>,
+    pub market_value: Option<f64>,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(rename_all: "camelCase")
+pub struct Instrument {
+    pub asset_type: str,
+    pub symbol: str,
+    pub description: Option<str>,
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct AccountReply { securities_account: Account }
+
+/// how much of an account to fetch.
+@derive(Copy, std.Eq, std.Show)
+pub enum Detail {
+    Balances,
+    /// balances and positions.
+    Positions,
+}
+
+priv fn detail_query(d: Detail) -> str {
+    match d {
+        .Balances => "",
+        .Positions => "?fields=positions",
+    }
+}
+
+/// the accounts this login may use.
+pub fn Client.account_ids(mut c: Client) -> Vec<AccountId>
+    needs { http.Client, std.sys.Clock, std.sys.Fs } fails { Error } {
+    get_json<Vec<AccountId>>(mut c, "/trader/v1/accounts/accountNumbers")?
+}
+
+/// every linked account.
+pub fn Client.accounts(mut c: Client, detail: Detail = .Balances) -> Vec<Account>
+    needs { http.Client, std.sys.Clock, std.sys.Fs } fails { Error } {
+    let replies = get_json<Vec<AccountReply>>(mut c, "/trader/v1/accounts${detail_query(detail)}")?
+    let out: Vec<Account> = []
+    for r in move replies { out.push(r.securities_account) }
+    out
+}
+
+/// one account. `hash` is an [[AccountId]]'s `hash_value`, not the account number.
+pub fn Client.account(mut c: Client, hash: str, detail: Detail = .Balances) -> Account
+    needs { http.Client, std.sys.Clock, std.sys.Fs } fails { Error } {
+    get_json<AccountReply>(mut c, "/trader/v1/accounts/${encoded(hash)}${detail_query(detail)}")?.securities_account
+}

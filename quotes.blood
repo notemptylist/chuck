@@ -1,0 +1,73 @@
+namespace chuck
+
+/// the latest prices for one symbol. which ones are set depends on the asset type.
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(rename_all: "camelCase")
+pub struct Prices {
+    pub last_price: Option<f64>,
+    pub bid_price: Option<f64>,
+    pub ask_price: Option<f64>,
+    pub mark: Option<f64>,
+    pub open_price: Option<f64>,
+    pub high_price: Option<f64>,
+    pub low_price: Option<f64>,
+    pub close_price: Option<f64>,
+    pub net_change: Option<f64>,
+    pub total_volume: Option<f64>,
+    /// unix milliseconds.
+    pub quote_time: Option<i64>,
+    /// unix milliseconds.
+    pub trade_time: Option<i64>,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(rename_all: "camelCase")
+pub struct Quote {
+    pub symbol: str,
+    pub asset_main_type: str,
+    /// false when the prices are delayed.
+    pub realtime: Option<bool>,
+    @std.Json(rename: "quote")
+    pub prices: Prices,
+}
+
+pub struct Quotes {
+    pub found: Vec<Quote>,
+    /// symbols schwab did not recognize.
+    pub invalid: Vec<str>,
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct QuoteErrors { invalid_symbols: Vec<str> = [] }
+
+/// quotes come as an object keyed by symbol, with unknown symbols listed under `errors`.
+priv fn parse_quotes(text: str) -> Quotes fails { std.json.Bad } {
+    let out = Quotes { found: [], invalid: [] }
+    let doc = std.json.Cursor.new(text)
+    while doc.next_field()? is .Some(f) {
+        if f.key_eq("errors") {
+            out.invalid = f.value.decode<QuoteErrors>()?.invalid_symbols
+        } else {
+            out.found.push(f.value.decode<Quote>()?)
+        }
+    }
+    out
+}
+
+/// prices for several symbols in one request, such as `["AAPL", "$$SPX", "/ES"]`.
+pub fn Client.quotes(mut c: Client, symbols: [str]) -> Quotes
+    needs { http.Client, std.sys.Clock, std.sys.Fs } fails { Error } {
+    if symbols.len == 0 { return Quotes { found: [], invalid: [] } }
+    let list = encoded(std.text.join(symbols.to_vec(), ","))
+    let text = c.get_raw("/marketdata/v1/quotes?symbols=$list&fields=quote")?
+    parse_quotes(text) catch { e => fail .BadReply("quotes: ${e.format()}") }
+}
+
+/// prices for one symbol, or `None` if schwab does not recognize it.
+pub fn Client.quote(mut c: Client, symbol: str) -> Option<Quote>
+    needs { http.Client, std.sys.Clock, std.sys.Fs } fails { Error } {
+    let q = c.quotes([symbol.clone()])?
+    if q.found.is_empty() { return .None }
+    .Some(q.found[0].clone())
+}
