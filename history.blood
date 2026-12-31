@@ -4,9 +4,14 @@ namespace chuck
 @derive(Copy, std.Eq, std.Show)
 pub enum Every { Minute, FiveMinutes, TenMinutes, FifteenMinutes, ThirtyMinutes, Day, Week, Month }
 
-/// which trading hours to include.
+/// which trading hours to include in candles shorter than a day.
 @derive(Copy, std.Eq, std.Show)
-pub enum Hours { Normal, Extended }
+pub enum Hours {
+    /// 9:30 to 16:00 in new york, whatever the day. schwab also returns the few trades it has for
+    /// weekends and for the hours after an early close, so skip those yourself if they matter.
+    Normal,
+    Extended,
+}
 
 /// the width as schwab's query parameters. it accepts only some pairs of period and frequency.
 priv fn Every.query(e: Every) -> str {
@@ -39,8 +44,11 @@ priv struct CandleList { candles: Vec<Candle> = [] }
 
 /// past prices for one symbol between two times. `.Extended` adds trades outside normal hours.
 ///
-/// schwab keeps minute candles for a limited time and does not say how long when asked by date.
-/// others have seen about 48 days for one minute, so check where the first candle starts.
+/// schwab starts from the beginning of the day `from` falls on, so the first candles can be earlier
+/// than `from`.
+///
+/// it keeps minute candles for a limited time and does not say how long. 30 days worked for every
+/// width, and others have seen about 48 for one minute, so check where the first candle starts.
 pub fn Client.candles(mut c: Client, symbol: str, every: Every, from: std.time.Timestamp, to: std.time.Timestamp, hours: Hours = .Normal) -> Vec<Candle>
     needs { http.Client, std.sys.Clock, std.sys.Fs } fails { Error } {
     let range = "startDate=${from.ns / 1_000_000}&endDate=${to.ns / 1_000_000}"

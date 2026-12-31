@@ -6,7 +6,7 @@ Until 1.0, a new middle number (0.1 to 0.2) may break callers, and **Breaking** 
 
 ### Added
 
-- `Client.candles` gets past prices between two times, from one-minute to monthly candles. Daily candles have been tried against Schwab. The other widths have not.
+- `Client.candles` gets past prices between two times, from one-minute to monthly candles. Every width has been tried against Schwab with a stock. Minute candles can include a few thin ones from weekends and after an early close, even with `.Normal` hours.
 - `history` in the quotes example prints the last 30 days of candles, daily or in any other width.
 
 ## 0.2.1 (2026-12-31)
