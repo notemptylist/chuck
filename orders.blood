@@ -130,7 +130,7 @@ priv fn Offset.validate(o: Offset) fails { Error } {
 
 /// what to preview or place: one order, or several that depend on each other.
 ///
-/// a group is sent as one request, so it is accepted or refused as a whole.
+/// a group is sent as one request.
 @derive(std.Eq, std.Show)
 pub enum NewOrder {
     Single(Ticket),
@@ -396,8 +396,8 @@ pub fn Client.preview_order(mut c: Client, hash: str, order: NewOrder) -> Previe
 }
 
 /// **places a real order.** returns its id, or `None` if schwab accepted it without giving one, as it
-/// does for some orders that fill at once. a group has the id of its outermost order, and the others
-/// are in [[Order]]'s `children`.
+/// does for some orders that fill at once. for a group, look the id up with [[Client.order]]: the
+/// orders inside it are in `children`.
 ///
 /// the request is sent once and never retried. on `OrderUncertain`, look at [[Client.orders]] before
 /// doing anything else.
