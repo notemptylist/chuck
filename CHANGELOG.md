@@ -2,6 +2,12 @@
 
 Until 1.0, a new middle number (0.1 to 0.2) may break callers, and **Breaking** says how. A new last number does not.
 
+## 0.2.1 (not released yet)
+
+### Fixed
+
+- A read whose access token Schwab rejects (401) now refreshes it and tries once more. Orders are still sent only once.
+
 ## 0.2.0 (2026-12-31)
 
 ### Breaking

@@ -82,6 +82,7 @@ let until_canceled: chuck.NewOrder = .Single(chuck.Ticket { legs, pricing, lasts
 
 - Schwab ends every login after seven days. Calls then fail with `LoginRequired`; `login_expires_in` lets you warn ahead of time.
 - Access tokens renew by themselves. Processes sharing a token file take turns, so only one refreshes.
+- If Schwab rejects an access token early, a read refreshes it and tries once more. An order is never sent again: it fails with `Api` and status 401.
 - The token file is **not encrypted**. It is created with mode 0600.
 - Failed reads are retried up to three times on 429, 5xx and dropped connections. If Schwab names a wait, each retry waits that long, up to a minute.
 - Asking too often fails with `RateLimited`, which carries Schwab's wait in seconds if it gave one. A rate-limited order was not placed, and is not retried.

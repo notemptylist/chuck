@@ -183,6 +183,58 @@ test "a rate limited token refresh is not a refused login" {
     }
 }
 
+/// answers as `/rejected` would whenever a request carries the token `bad`.
+priv layer RejectToken(bad: str): http.Client needs { http.Client } {
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
+        let r = req.clone()
+        if r.headers.get("Authorization") == .Some("Bearer $bad") { r.url = "https://api.schwabapi.com/rejected" }
+        http.Client.open(r)?
+    }
+    ..
+}
+
+test "a read with a rejected token refreshes and tries once more" {
+    provide { http.Client.Stub(.empty()), RejectToken("a1"), std.sys.Clock.Test, std.sys.MemFs } {
+        let c = signed_in()?
+        http.ClientStubCtrl.on_get("/rejected", 401, "expired")
+        http.ClientStubCtrl.on_post("/v1/oauth/token", 200, r#"{"access_token":"a2","refresh_token":"r1","expires_in":1800}"#)
+        http.ClientStubCtrl.on_get("/x", 200, "fine")
+        std.sys.Clock.Test.advance(std.time.seconds(100))
+        assert c.get_raw("/x")? == "fine"
+        let sent = http.ClientStubCtrl.requests()
+        assert sent.len() == 3
+        assert sent_body(sent[1]) == "grant_type=refresh_token&refresh_token=r1"
+        assert sent[2].headers.get("Authorization") == .Some("Bearer a2")
+        let again = Client.open(test_config())?
+        assert again.tokens.access == "a2" && again.login_expires_in() == 7 * DAY_S - 100
+    }
+}
+
+test "a read that is still rejected after a refresh fails" {
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Test, std.sys.MemFs } {
+        let c = signed_in()?
+        http.ClientStubCtrl.on_post("/v1/oauth/token", 200, r#"{"access_token":"a2","expires_in":1800}"#)
+        http.ClientStubCtrl.on_get("/x", 401, "no")
+        assert (try c.get_raw("/x")) == .Err(.Api { status: 401, body: "no" })
+        assert http.ClientStubCtrl.request_count() == 3
+    }
+}
+
+test "a rejected token another client already replaced is not refreshed again" {
+    provide { http.Client.Stub(.empty()), RejectToken("a1"), std.sys.Clock.Test, std.sys.MemFs } {
+        let first = signed_in()?
+        let second = Client.open(test_config())?
+        http.ClientStubCtrl.on_get("/rejected", 401, "expired")
+        http.ClientStubCtrl.on_post("/v1/oauth/token", 200, r#"{"access_token":"a2","expires_in":1800}"#)
+        http.ClientStubCtrl.on_get("/x", 200, "fine")
+        let _ = first.get_raw("/x")?
+        http.ClientStubCtrl.clear_requests()
+        assert second.get_raw("/x")? == "fine"
+        // the rejected read and the one that worked, with no refresh between them.
+        assert http.ClientStubCtrl.request_count() == 2
+    }
+}
+
 test "a corrupt token file is an error, not a silent logout" {
     provide { http.Client.Stub(.empty()), std.sys.Clock.Test, std.sys.MemFs } {
         std.sys.write_text("/tokens.json", "{")?
