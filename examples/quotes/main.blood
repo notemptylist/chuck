@@ -187,6 +187,8 @@ priv fn report(args: [str]) -> Option<str>
         chuck.Error.NoCode => .Some("that url holds no authorization code."),
         chuck.Error.Config(why) => .Some("bad config: $why"),
         chuck.Error.Auth { status, body } => .Some("schwab refused the login ($status): $body"),
+        chuck.Error.RateLimited { retry_after_s: .Some(s), .. } => .Some("schwab says to slow down. try again in $s seconds."),
+        chuck.Error.RateLimited { .. } => .Some("schwab says to slow down. try again later."),
         chuck.Error.Api { status, body } => .Some("schwab answered $status: $body"),
         chuck.Error.Stream { code, message } => .Some("the stream refused us ($code): $message"),
         chuck.Error.BadOrder(why) => .Some("bad order: $why"),

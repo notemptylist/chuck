@@ -322,7 +322,7 @@ priv fn send_once(mut c: Client, method: http.Method, path: str, body: Option<st
     }
     // a gateway can fail after the order was passed on.
     if res.status >= 500 { fail .OrderUncertain("schwab answered ${res.status}: ${body_text(res)}") }
-    if !res.is_ok() { fail .Api { status: res.status, body: body_text(res) } }
+    if !res.is_ok() { fail refusal(res) }
     res
 }
 

@@ -72,7 +72,7 @@ let until_canceled: chuck.NewOrder = .Single(chuck.Ticket { legs, pricing, lasts
 - Schwab accepted previews of trailing stops, closing orders, one-cancels-other and brackets. None has been placed for real. `probe AAPL LOW HIGH` in the example previews each kind.
 - The preview of a one-cancels-other has no `order_value` or `commission`.
 
-**Coming from 0.1.0:** `NewOrder { legs, pricing, ... }` is now `.Single(chuck.Ticket { legs, pricing, ... })`. `NewOrder.single(...)` is unchanged. `Pricing` has new cases, so a `match` on it needs updating.
+**Coming from 0.1.0:** `NewOrder { legs, pricing, ... }` is now `.Single(chuck.Ticket { legs, pricing, ... })`. `NewOrder.single(...)` is unchanged. `Pricing` and `Error` have new cases, so a `match` on them needs updating. A 429 is now `RateLimited`, not `Api` or `Auth`.
 
 ## Setup
 
@@ -83,7 +83,8 @@ let until_canceled: chuck.NewOrder = .Single(chuck.Ticket { legs, pricing, lasts
 - Schwab ends every login after seven days. Calls then fail with `LoginRequired`; `login_expires_in` lets you warn ahead of time.
 - Access tokens renew by themselves. Processes sharing a token file take turns, so only one refreshes.
 - The token file is **not encrypted**. It is created with mode 0600.
-- Failed reads are retried up to three times on 429, 5xx and dropped connections.
+- Failed reads are retried up to three times on 429, 5xx and dropped connections. If Schwab names a wait, each retry waits that long, up to a minute.
+- Asking too often fails with `RateLimited`, which carries Schwab's wait in seconds if it gave one. A rate-limited order was not placed, and is not retried.
 - A stream update holds only the fields that changed. `None` means "as before".
 - `Stream.next` reconnects and subscribes again by itself. Updates sent while the link was down are lost.
 - Schwab allows one stream per user at a time.

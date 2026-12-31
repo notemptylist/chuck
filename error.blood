@@ -11,7 +11,11 @@ pub enum Error {
     NoCode,
     /// schwab refused to issue tokens.
     Auth { status: u16, body: str },
-    /// schwab answered an api call with an error status.
+    /// schwab says we ask too often (429). it did not act on the request.
+    ///
+    /// `retry_after_s` is how long to wait, if schwab gave it in seconds.
+    RateLimited { retry_after_s: Option<u64>, body: str },
+    /// schwab answered an api call with any other error status.
     Api { status: u16, body: str },
     /// the streaming server refused a login or a subscription.
     Stream { code: i64, message: str },
