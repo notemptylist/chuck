@@ -332,7 +332,9 @@ pub struct Preview {
     /// reasons schwab would refuse it. empty means it would be accepted.
     pub rejects: Vec<str>,
     pub warnings: Vec<str>,
+    /// absent for a pair. for a trigger, this is the first order's.
     pub order_value: Option<decimal.Decimal>,
+    /// absent for a pair.
     pub commission: Option<decimal.Decimal>,
     /// everything schwab answered.
     pub json: str,
@@ -361,7 +363,11 @@ priv struct PreviewStrategy { order_balance: Option<OrderBalance> }
 
 @derive(std.Json)
 @std.Json(rename_all: "camelCase")
-priv struct PreviewReply { order_strategy: PreviewStrategy, order_validation_result: Findings }
+priv struct PreviewReply {
+    // schwab leaves this out for a pair.
+    order_strategy: Option<PreviewStrategy>,
+    order_validation_result: Findings,
+}
 
 priv fn parse_preview(json: str) -> Preview fails { std.json.Bad } {
     let r = std.json.decode<PreviewReply>(json)?
@@ -373,9 +379,11 @@ priv fn parse_preview(json: str) -> Preview fails { std.json.Bad } {
     for f in found.reviews { warnings.push(f.activity_message.clone()) }
     for f in found.alerts { warnings.push(f.activity_message.clone()) }
     let out = Preview { rejects, warnings, order_value: .None, commission: .None, json: json.clone() }
-    if r.order_strategy.order_balance is .Some(b) {
-        out.order_value = b.order_value
-        out.commission = b.projected_commission
+    if r.order_strategy is .Some(s) {
+        if s.order_balance is .Some(b) {
+            out.order_value = b.order_value
+            out.commission = b.projected_commission
+        }
     }
     out
 }

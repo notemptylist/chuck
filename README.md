@@ -65,7 +65,8 @@ let until_canceled: chuck.NewOrder = .Single(chuck.Ticket { legs, pricing, lasts
 - **`OrderUncertain` means the order may have gone through.** Look at `client.orders(...)` before sending anything again.
 - `place_order` returns no id when schwab gives none, as for some orders that fill at once.
 - Stocks, options, multi-leg spreads, trailing stops, closing orders, one-cancels-other, triggers and brackets are written. Replacing orders and trailing stop-limits are not.
-- Schwab accepted previews of trailing stops and closing orders. **Previews of groups fail with `BadReply` for now**: schwab answers those in another shape. `probe AAPL LOW HIGH` in the example previews each kind.
+- Schwab accepted previews of trailing stops, closing orders, one-cancels-other and brackets. None has been placed for real. `probe AAPL LOW HIGH` in the example previews each kind.
+- The preview of a one-cancels-other has no `order_value` or `commission`.
 
 **Coming from 0.1.0:** `NewOrder { legs, pricing, ... }` is now `.Single(chuck.Ticket { legs, pricing, ... })`. `NewOrder.single(...)` is unchanged. `Pricing` has new cases, so a `match` on it needs updating.
 

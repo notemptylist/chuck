@@ -238,3 +238,20 @@ test "orders decode, with nested children" {
             "?fromEnteredTime=1970-01-01T00%3A00%3A00.000Z&toEnteredTime=2025-12-07T04%3A33%3A04.668Z")
     }
 }
+
+// the next two replies are schwab's own, shortened.
+
+test "a preview of a pair has warnings but no value" {
+    let p = parse_preview(r#"{"orderId":0,"orderValidationResult":{"warns":[{"activityMessage":"it becomes a Market order.","originalSeverity":"WARN"}]},"commissionAndFee":{}}"#)?
+    assert p.rejects.is_empty() && p.warnings == ["it becomes a Market order."]
+    assert p.order_value is .None && p.commission is .None
+}
+
+test "a preview of a bracket has the value of its entry" {
+    let p = parse_preview(r#"{"orderId":0,"orderStrategy":{"advancedOrderType":"OTOCO","orderBalance":{"orderValue":337.23,"projectedCommission":0.0},"orderStrategyType":"TRIGGER","status":"ACCEPTED"},"orderValidationResult":{"warns":[]}}"#)?
+    assert p.rejects.is_empty() && p.order_value == .Some(dec("337.23")?)
+}
+
+test "a preview without a verdict is not taken for a yes" {
+    assert (try parse_preview(r#"{"orderId":0}"#)) is .Err(_)
+}
