@@ -1,0 +1,198 @@
+namespace chuck
+
+/// schwab sends a heartbeat about every ten seconds, so silence this long means the link is dead.
+priv const SILENCE_NS: u64 = 35_000_000_000
+priv const REPLY_NS: u64 = 10_000_000_000
+priv const FIRST_BACKOFF_NS: u64 = 2_000_000_000
+priv const MAX_BACKOFF_NS: u64 = 120_000_000_000
+
+priv struct Subscription {
+    service: Service,
+    keys: Vec<str>,
+    fields: Vec<u64>,
+}
+
+/// live data from schwab. schwab allows one stream per user at a time.
+///
+/// call [[Stream.next]] in a loop. it is what reads the socket, answers pings and reconnects, so a
+/// program that stops calling it falls behind and is eventually cut off.
+pub linear struct Stream {
+    priv conn: http.WsConn,
+    priv info: StreamerInfo,
+    priv dial: http.WsDialConfig,
+    priv subs: Vec<Subscription>,
+    priv pending: Vec<Update>,
+    priv request_id: u64,
+    /// when the server was last heard from.
+    priv heard: u64,
+    /// set while the link is down: when to try again, and how long to wait after that.
+    priv retry: Option<(u64, u64)>,
+}
+
+priv linear struct Link { conn: http.WsConn, info: StreamerInfo }
+
+/// opens a connection and logs in.
+priv fn open_link(mut client: Client, dial: http.WsDialConfig) -> Link
+    needs { http.Client, http.HostLookup, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, tls.Tls }
+    fails { Error } {
+    let prefs = get_json<Preferences>(mut client, "/trader/v1/userPreference")?
+    if prefs.streamer_info.is_empty() { fail .BadReply("userPreference holds no streamerInfo") }
+    let info = prefs.streamer_info[0].clone()
+    let conn = http.WsConn.connect(info.streamer_socket_url, [], .None, dial) catch { e => fail .Network("$e") }
+    errdefer conn.abort()
+    let deadline = std.sys.Clock.now() + REPLY_NS
+    conn.send_text(login_text(info, 0, client.tokens.access), deadline) catch { e => fail .Network("$e") }
+    loop {
+        match read_message(mut conn, deadline) {
+            .Text(text) => {
+                let m = parse_message(text) catch { std.json.Bad { .. } => fail .BadReply("unreadable stream login reply") }
+                if m.refused is .Some(r) { fail .Stream { code: r.0, message: r.1.clone() } }
+                if m.logged_in { break }
+            },
+            .Quiet => fail .Network("no reply to the stream login"),
+            .Lost(why) => fail .Network("the stream closed during login: $why"),
+        }
+    }
+    Link { conn, info }
+}
+
+priv enum Read {
+    Text(str),
+    /// nothing arrived in time. the link is still good.
+    Quiet,
+    /// holds the reason.
+    Lost(str),
+}
+
+priv fn read_message(mut conn: http.WsConn, deadline: u64) -> Read
+    needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, tls.Tls } {
+    loop {
+        let event = conn.next_event(deadline) catch {
+            http.WsConnError.Transport(http.FetchError.Timeout {}) => return .Quiet,
+            // the calling task was told to stop, which says nothing about the link.
+            http.WsConnError.Transport(http.FetchError.Cancelled {}) => return .Quiet,
+            e => return .Lost("$e"),
+        }
+        match move event {
+            .Some(.Message(.Text(text))) => return .Text(text),
+            .None | .Some(.Closed(_)) => return .Lost("closed by the server"),
+            _ => (),
+        }
+    }
+}
+
+/// connects and logs in. subscribe next: schwab drops a stream that asks for nothing.
+pub fn Stream.connect(mut client: Client) -> Stream
+    needs { http.Client, http.HostLookup, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, tls.Tls }
+    fails { Error } {
+    connect_with(mut client, http.WsDialConfig {})?
+}
+
+priv fn connect_with(mut client: Client, move dial: http.WsDialConfig) -> Stream
+    needs { http.Client, http.HostLookup, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, tls.Tls }
+    fails { Error } {
+    let Link { conn, info } = open_link(mut client, dial)?
+    Stream { conn, info, dial, subs: [], pending: [], request_id: 0, heard: std.sys.Clock.now(), retry: .None }
+}
+
+/// asks for `fields` of `keys`, replacing whatever this service was sending before.
+///
+/// it lasts across reconnects. if schwab refuses it, a later [[Stream.next]] fails with `Stream`.
+pub fn Stream.subscribe(mut s: Stream, service: Service, keys: [str], fields: [u64])
+    needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, tls.Tls } {
+    s.forget(service)
+    s.subs.push(Subscription { service, keys: keys.to_vec(), fields: fields.to_vec() })
+    s.send_subscription(s.subs.len() - 1, "SUBS")
+}
+
+/// stops everything this service sends.
+pub fn Stream.unsubscribe(mut s: Stream, service: Service)
+    needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, tls.Tls } {
+    for i in 0..s.subs.len() {
+        if s.subs[i].service == service {
+            s.send_subscription(i, "UNSUBS")
+            break
+        }
+    }
+    s.forget(service)
+}
+
+priv fn Stream.forget(mut s: Stream, service: Service) {
+    s.subs = s.subs.filter { x => x.service != service }
+}
+
+/// while the link is down this sends nothing: reconnecting sends every subscription again.
+priv fn Stream.send_subscription(mut s: Stream, at: u64, command: str)
+    needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, tls.Tls } {
+    if s.retry is .Some(_) { return }
+    s.request_id += 1
+    let text = subscription_text(s.info, s.request_id, command, s.subs[at])
+    let now = std.sys.Clock.now()
+    s.conn.send_text(text, now + REPLY_NS) catch {
+        http.WsConnError.Protocol(_) | http.WsConnError.Transport(_) => s.retry = .Some((now, FIRST_BACKOFF_NS)),
+    }
+}
+
+/// the next update, or `None` if none came within `wait`.
+///
+/// a lost connection is reopened from here, waiting longer after each failure, and the
+/// subscriptions are sent again. updates sent while it was down are gone.
+pub fn Stream.next(mut s: Stream, mut client: Client, wait: std.time.Duration) -> Option<Update>
+    needs { http.Client, http.HostLookup, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, tls.Tls }
+    fails { Error } {
+    let deadline = std.sys.Clock.now() + std.num.max(wait.ns, 0).to_u64()
+    loop {
+        let ready: Option<Update> = try s.pending.pop()
+        if ready is .Some(_) { return ready }
+        let now = std.sys.Clock.now()
+        if s.retry is .Some(r) {
+            if r.0 > now {
+                let until = std.num.min(r.0, deadline)
+                if until > now { std.sys.Clock.sleep(std.time.nanos(until - now)) }
+                if r.0 > deadline { return .None }
+            }
+            s.reopen(mut client, r.1)?
+            continue
+        }
+        let silent_at = s.heard + SILENCE_NS
+        match read_message(mut s.conn, std.num.min(deadline, silent_at)) {
+            .Text(text) => {
+                s.heard = std.sys.Clock.now()
+                let m = parse_message(text) catch { e => fail .BadReply("stream: ${e.format()}") }
+                // reversed, because `pop` takes from the end.
+                while !m.updates.is_empty() { s.pending.push(m.updates.pop() catch { NotFound {} => break }) }
+                if m.refused is .Some(r) { fail .Stream { code: r.0, message: r.1.clone() } }
+            },
+            .Quiet => {
+                if silent_at <= deadline { s.retry = .Some((now, FIRST_BACKOFF_NS)) } else { return .None }
+            },
+            .Lost(_) => s.retry = .Some((std.sys.Clock.now(), FIRST_BACKOFF_NS)),
+        }
+    }
+}
+
+/// one attempt to reconnect. a network failure only schedules the next attempt.
+priv fn Stream.reopen(mut s: Stream, mut client: Client, backoff: u64)
+    needs { http.Client, http.HostLookup, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, tls.Tls }
+    fails { Error } {
+    let link = open_link(mut client, s.dial) catch {
+        Error.Network(_) => {
+            s.retry = .Some((std.sys.Clock.now() + backoff, std.num.min(backoff * 2, MAX_BACKOFF_NS)))
+            return
+        },
+        e => fail e,
+    }
+    let Link { conn, info } = move link
+    let old = std.mem.replace(mut s.conn, move conn)
+    old.abort()
+    s.info = info
+    s.heard = std.sys.Clock.now()
+    s.retry = .None
+    for i in 0..s.subs.len() { s.send_subscription(i, "SUBS") }
+}
+
+/// says goodbye and closes the connection.
+pub fn Stream.close(move s: Stream) needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, tls.Tls } {
+    let Stream { conn, retry, .. } = move s
+    if retry is .Some(_) { conn.abort() } else { conn.close(http.WsClose.normal(), 2_000) }
+}

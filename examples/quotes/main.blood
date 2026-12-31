@@ -1,0 +1,106 @@
+/// signs in to schwab and prints prices. read-only: it cannot trade.
+///
+///     export SCHWAB_APP_KEY=... SCHWAB_APP_SECRET=...
+///     blood run quotes_example.main -- login
+///     blood run quotes_example.main -- AAPL MSFT
+///     blood run quotes_example.main -- watch AAPL MSFT
+///
+/// set SCHWAB_CALLBACK_URL if the app is not registered with https://127.0.0.1.
+namespace quotes_example
+
+@derive(std.Eq)
+priv struct Usage { message: str }
+
+priv fn required(name: str) -> str needs { std.sys.Env } fails { Usage } {
+    std.sys.Env.var(name) ?? fail Usage { message: "set $name" }
+}
+
+priv fn load_config() -> chuck.Config needs { std.sys.Env, std.sys.Fs } fails { Usage, std.sys.IoError } {
+    let dir = "${required("HOME")?}/.chuck"
+    std.sys.Fs.make_dir_all(dir)?
+    chuck.Config {
+        app_key: required("SCHWAB_APP_KEY")?,
+        app_secret: std.Redacted.new(required("SCHWAB_APP_SECRET")?),
+        callback_url: std.sys.Env.var("SCHWAB_CALLBACK_URL") ?? "https://127.0.0.1",
+        token_file: "$dir/tokens.json",
+    }
+}
+
+/// reads one line from stdin.
+priv fn read_line() -> str needs { std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let buf = std.bytes.Bytes.new()
+    while std.sys.Stdio.read_in(mut buf)? > 0 {
+        if buf.to_str()?.contains("\n") { break }
+    }
+    buf.to_str()?.trim().clone()
+}
+
+priv fn show(p: Option<f64>) -> str { if p is .Some(x) { "$x" } else { "-" } }
+
+/// prints changes until it is stopped.
+priv fn watch(mut client: chuck.Client, symbols: [str])
+    needs { http.Client, http.HostLookup, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots, tls.Tls }
+    fails { Usage, chuck.Error, std.sys.IoError } {
+    if symbols.len == 0 { fail Usage { message: "usage: watch SYMBOL..." } }
+    let stream = chuck.Stream.connect(mut client)?
+    defer stream.close()
+    stream.subscribe(.Equities, symbols, chuck.EQUITY_FIELDS)
+    loop {
+        let .Some(u) = stream.next(mut client, std.time.seconds(60))? else { continue }
+        let t = u.equity()
+        std.sys.Stdio.write_out("${u.key}  last ${show(t.last)}  bid ${show(t.bid)}  ask ${show(t.ask)}  volume ${show(t.volume)}\n")?
+    }
+}
+
+priv fn run(args: [str])
+    needs { http.Client, http.HostLookup, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots, tls.Tls }
+    fails { Usage, chuck.Error, std.sys.IoError, std.Malformed } {
+    if args.len == 0 { fail Usage { message: "usage: login | SYMBOL... | watch SYMBOL..." } }
+    let config = load_config()?
+    if args[0] == "login" {
+        std.sys.Stdio.eprintln("open this page and approve the app:\n\n${chuck.authorize_url(config)}\n")
+        std.sys.Stdio.eprintln("the browser then fails to load a page. paste its whole url here within 30 seconds:")
+        let _ = chuck.login(move config, read_line()?)?
+        std.sys.Stdio.eprintln("signed in for seven days.")
+        return
+    }
+    let client = chuck.Client.open(move config)?
+    if args[0] == "watch" { return watch(mut client, args[1..args.len])? }
+    let quotes = client.quotes(args)?
+    for q in quotes.found {
+        std.sys.Stdio.write_out("${q.symbol}  last ${show(q.prices.last_price)}  bid ${show(q.prices.bid_price)}  ask ${show(q.prices.ask_price)}\n")?
+    }
+    for s in quotes.invalid { std.sys.Stdio.eprintln("unknown symbol: $s") }
+}
+
+/// runs the command and turns every failure into one message.
+priv fn report(args: [str]) -> Option<str>
+    needs { http.Client, http.HostLookup, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots, tls.Tls } {
+    try {
+        run(args)?
+        .None
+    } catch {
+        Usage { message } => .Some(message),
+        std.sys.IoError { kind, path } => .Some("$path: $kind"),
+        std.Malformed { .. } => .Some("the input is not utf-8"),
+        chuck.Error.LoginRequired => .Some("not signed in, or the login ended. run `login` first."),
+        chuck.Error.NoCode => .Some("that url holds no authorization code."),
+        chuck.Error.Config(why) => .Some("bad config: $why"),
+        chuck.Error.Auth { status, body } => .Some("schwab refused the login ($status): $body"),
+        chuck.Error.Api { status, body } => .Some("schwab answered $status: $body"),
+        chuck.Error.Stream { code, message } => .Some("the stream refused us ($code): $message"),
+        chuck.Error.Network(why) => .Some("network: $why"),
+        chuck.Error.BadReply(why) => .Some("unexpected reply: $why"),
+        chuck.Error.Storage(why) => .Some("token file: $why"),
+    }
+}
+
+pub fn main() -> u8 {
+    provide { tls.awslc.Sys, tls.awslc.Live, http.Client.Host } {
+        if report(std.os.args()) is .Some(message) {
+            std.sys.Stdio.eprintln(message)
+            return 1
+        }
+        0
+    }
+}

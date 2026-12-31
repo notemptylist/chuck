@@ -1,0 +1,145 @@
+namespace chuck
+
+priv fn test_info() -> StreamerInfo {
+    StreamerInfo {
+        streamer_socket_url: "wss://example.test/ws",
+        schwab_client_customer_id: "cust",
+        schwab_client_correl_id: "correl",
+        schwab_client_channel: "N9",
+        schwab_client_function_id: "APIAPP",
+    }
+}
+
+test "the login message has the shape schwab expects" {
+    assert login_text(test_info(), 0, "a1") ==
+        r#"{"service":"ADMIN","command":"LOGIN","requestid":0,"SchwabClientCustomerId":"cust","SchwabClientCorrelId":"correl","parameters":{"Authorization":"a1","SchwabClientChannel":"N9","SchwabClientFunctionId":"APIAPP"}}"#
+}
+
+test "a subscription joins its keys and fields" {
+    let sub = Subscription { service: .Equities, keys: ["AAPL", "MSFT"], fields: [0, 1, 3] }
+    assert subscription_text(test_info(), 7, "SUBS", sub) ==
+        r#"{"requests":[{"service":"LEVELONE_EQUITIES","command":"SUBS","requestid":7,"SchwabClientCustomerId":"cust","SchwabClientCorrelId":"correl","parameters":{"keys":"AAPL,MSFT","fields":"0,1,3"}}]}"#
+}
+
+test "data becomes one update per symbol, holding only what changed" {
+    let m = parse_message(r#"{"data":[{"service":"LEVELONE_EQUITIES","timestamp":1765081984668,"command":"SUBS","content":[{"1":217.86,"3":217.93,"8":33292396,"key":"AMD"},{"6":"P","key":"INTC"}]}]}"#)?
+    assert m.updates.len() == 2 && m.refused is .None && !m.logged_in
+    assert m.updates[0].key == "AMD" && m.updates[0].timestamp == 1_765_081_984_668
+    let t = m.updates[0].equity()
+    assert t.bid == .Some(217.86) && t.last == .Some(217.93) && t.volume == .Some(33_292_396.0) && t.ask is .None
+    assert m.updates[1].text(6) == .Some("P") && m.updates[1].number(6) is .None
+}
+
+test "heartbeats hold nothing" {
+    let m = parse_message(r#"{"notify":[{"heartbeat":"1765081984668"}]}"#)?
+    assert m.updates.is_empty() && m.refused is .None
+}
+
+test "refusals are told apart from the several success codes" {
+    let login = parse_message(r#"{"response":[{"service":"ADMIN","command":"LOGIN","requestid":"0","content":{"code":0,"msg":"ok"}}]}"#)?
+    assert login.logged_in
+    let subs = parse_message(r#"{"response":[{"service":"LEVELONE_EQUITIES","command":"SUBS","content":{"code":26,"msg":"SUBS command succeeded"}}]}"#)?
+    assert subs.refused is .None && !subs.logged_in
+    let denied = parse_message(r#"{"response":[{"service":"ADMIN","command":"LOGIN","content":{"code":3,"msg":"denied"}}]}"#)?
+    assert denied.refused == .Some((3, "denied")) && !denied.logged_in
+}
+
+/// accepts one websocket and answers its login and first subscription with `tick`. returns the
+/// subscription. then drops the socket without a goodbye, or waits for the client if `linger`.
+priv fn serve_once(listener: std.os.Fd, deadline: u64, tick: str, linger: bool) -> str
+    needs { std.sys.Clock, std.sys.Net, std.sys.Poll, tls.Tls } fails { std.sys.IoError, tls.Error, std.io.TooLong, std.Malformed } {
+    let fd = accept_before(listener, deadline)?
+    let sock = http.Socket.from_fd(move fd)?
+    defer sock.close_before(deadline)
+    let key: str = ""
+    loop {
+        let .Some(line) = sock.read_line_str(4096, deadline)? else { return "eof" }
+        if line.is_empty() { break }
+        if line.starts_with("Sec-WebSocket-Key: ") { key = line[19..line.len()].clone() }
+    }
+    sock.write_all("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${http.websocket_accept_key(key)}\r\n\r\n", deadline)?
+    let seen: Vec<str> = []
+    let rx = std.bytes.Bytes.new()
+    loop {
+        let chunk = std.bytes.Bytes.new()
+        if sock.read(mut chunk, 4096, deadline)? == 0 { return if seen.len() > 1 { seen[1].clone() } else { "eof" } }
+        rx.push_bytes(chunk.view_of())
+        while http.ws_decode_frame(rx.view_of(), 65_536) is .Frame { frame, consumed } {
+            rx.consume(consumed)
+            if frame.opcode != 1 { return if seen.len() > 1 { seen[1].clone() } else { "early close" } }
+            seen.push(std.text.from_utf8_slice(frame.payload.view_of())?)
+            let out = if seen.len() == 1 {
+                http.ws_encode_frame(true, 1, r#"{"response":[{"service":"ADMIN","command":"LOGIN","content":{"code":0,"msg":"ok"}}]}"#, .None)
+            } else { http.ws_encode_frame(true, 1, tick, .None) }
+            sock.write_all(out.view_of(), deadline)?
+            if seen.len() == 2 && !linger { return seen[1].clone() }
+        }
+    }
+}
+
+/// polls, so a client that never dials fails the test instead of hanging it.
+priv fn accept_before(listener: std.os.Fd, deadline: u64) -> std.os.Fd
+    needs { std.sys.Clock, std.sys.Net } fails { std.sys.IoError } {
+    std.sys.Net.set_nonblocking(listener, true)?
+    loop {
+        let got: Option<std.os.Fd> = try std.sys.Net.accept_nonblocking(listener)
+        if move got is .Some(fd) { return fd }
+        if std.sys.Clock.now() > deadline { fail std.sys.io(.TimedOut, "accept") }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+}
+
+/// serves a connection that is cut, then one that stays. returns the second one's subscription.
+priv fn serve_twice(listener: std.os.Fd, deadline: u64) -> str
+    needs { std.sys.Clock, std.sys.Net, std.sys.Poll, tls.Tls } {
+    let tick1 = r#"{"data":[{"service":"LEVELONE_EQUITIES","timestamp":1,"content":[{"key":"AAPL","3":1.5},{"key":"MSFT","3":2.5}]}]}"#
+    let tick2 = r#"{"data":[{"service":"LEVELONE_EQUITIES","timestamp":2,"content":[{"key":"AAPL","3":3.5}]}]}"#
+    try {
+        let _ = serve_once(listener, deadline, tick1, false)?
+        serve_once(listener, deadline, tick2, true)?
+    } catch {
+        std.sys.IoError { kind, path } => "server failed: $path: $kind",
+        tls.Error.Cert { .. } | tls.Error.Alert { .. } | tls.Error.Protocol { .. } | tls.Error.Truncated { .. }
+            | tls.Error.Io { .. } | tls.Error.Disabled => "server failed: tls",
+        std.io.TooLong { .. } => "server failed: header too long",
+        std.Malformed { .. } => "server failed: not utf-8",
+    }
+}
+
+/// subscribes, then describes the next four answers. the link is cut after the second.
+priv fn read_four(mut client: Client) -> Vec<str>
+    needs { http.Client, http.HostLookup, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, tls.Tls }
+    fails { Error } {
+    let stream = connect_with(mut client, http.WsDialConfig { allow_insecure: true, allow_private_ips: true })?
+    defer stream.close()
+    stream.subscribe(.Equities, ["AAPL", "MSFT"], [0, 3])
+    let out: Vec<str> = []
+    for ms in [3_000i64, 3_000, 3_000, 50] {
+        match stream.next(mut client, std.time.millis(ms))? {
+            .Some(u) => out.push("${u.key} ${u.number(3) ?? 0.0}"),
+            .None => out.push("none"),
+        }
+    }
+    out
+}
+
+test "a dropped stream reconnects and subscribes again" {
+    provide {
+        tls.Disabled, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty,
+        http.LiteralLookup, std.tasks.Tasks = std.tasks.PoolTasks, std.sys.MemFs, http.Client.Stub(.empty()),
+    } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let client = signed_in()?
+        http.ClientStubCtrl.on_get("/trader/v1/userPreference", 200, "{\"streamerInfo\":[{\"streamerSocketUrl\":\"ws://127.0.0.1:$port/ws\",\"schwabClientCustomerId\":\"c\",\"schwabClientCorrelId\":\"r\",\"schwabClientChannel\":\"N9\",\"schwabClientFunctionId\":\"F\"}]}")
+        let deadline = std.sys.Clock.now() + 10_000_000_000
+        let (got, resent) = scope {
+            let server = fork { serve_twice(listener, deadline) }
+            let got = try read_four(mut client)
+            (got, server.join_ok())
+        }
+        assert got == .Ok(["AAPL 1.5", "MSFT 2.5", "AAPL 3.5", "none"])
+        assert resent.contains("\"keys\":\"AAPL,MSFT\",\"fields\":\"0,3\"")
+    }
+}

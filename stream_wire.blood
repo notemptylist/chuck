@@ -1,0 +1,219 @@
+/// the streaming protocol as text in and text out. nothing here touches the network.
+namespace chuck
+
+/// a kind of live data. each has its own field numbers, listed in schwab's streamer guide.
+@derive(Copy, std.Eq, std.Show)
+pub enum Service {
+    Equities,
+    Options,
+    Futures,
+    FuturesOptions,
+    Forex,
+    EquityChart,
+    FuturesChart,
+    NyseBook,
+    NasdaqBook,
+    OptionsBook,
+    EquityScreener,
+    OptionScreener,
+    AccountActivity,
+}
+
+priv fn Service.wire_name(s: Service) -> str {
+    match s {
+        .Equities => "LEVELONE_EQUITIES",
+        .Options => "LEVELONE_OPTIONS",
+        .Futures => "LEVELONE_FUTURES",
+        .FuturesOptions => "LEVELONE_FUTURES_OPTIONS",
+        .Forex => "LEVELONE_FOREX",
+        .EquityChart => "CHART_EQUITY",
+        .FuturesChart => "CHART_FUTURES",
+        .NyseBook => "NYSE_BOOK",
+        .NasdaqBook => "NASDAQ_BOOK",
+        .OptionsBook => "OPTIONS_BOOK",
+        .EquityScreener => "SCREENER_EQUITY",
+        .OptionScreener => "SCREENER_OPTION",
+        .AccountActivity => "ACCT_ACTIVITY",
+    }
+}
+
+/// one change to one symbol.
+///
+/// schwab sends only the fields that changed, so a missing field means "as before", not "none".
+@derive(std.Eq, std.Show)
+pub struct Update {
+    /// schwab's name for the service, such as `LEVELONE_EQUITIES`.
+    pub service: str,
+    /// the symbol, or whatever else the service is keyed by.
+    pub key: str,
+    /// unix milliseconds.
+    pub timestamp: i64,
+    /// the whole update as a json object keyed by field number.
+    pub json: str,
+}
+
+/// the number in field `n`, if this update carries one.
+pub fn Update.number(u: Update, n: u64) -> Option<f64> {
+    std.json.Cursor.new(u.json).opt_f64("$n") catch { std.json.Bad { .. } => .None }
+}
+
+/// the text in field `n`, if this update carries one.
+pub fn Update.text(u: Update, n: u64) -> Option<str> {
+    std.json.Cursor.new(u.json).opt_str("$n") catch { std.json.Bad { .. } => .None }
+}
+
+/// the fields [[Update.equity]] reads. pass these to [[Stream.subscribe]] for `.Equities`.
+pub const EQUITY_FIELDS: [u64; 8] = [0, 1, 2, 3, 4, 5, 8, 35]
+
+/// what changed for a stock.
+@derive(std.Eq, std.Show)
+pub struct EquityTick {
+    pub bid: Option<f64>,
+    pub ask: Option<f64>,
+    pub last: Option<f64>,
+    pub bid_size: Option<f64>,
+    pub ask_size: Option<f64>,
+    pub volume: Option<f64>,
+    /// unix milliseconds.
+    pub trade_time: Option<f64>,
+}
+
+/// reads an `.Equities` update.
+pub fn Update.equity(u: Update) -> EquityTick {
+    EquityTick {
+        bid: u.number(1),
+        ask: u.number(2),
+        last: u.number(3),
+        bid_size: u.number(4),
+        ask_size: u.number(5),
+        volume: u.number(8),
+        trade_time: u.number(35),
+    }
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct StreamerInfo {
+    streamer_socket_url: str,
+    schwab_client_customer_id: str,
+    schwab_client_correl_id: str,
+    schwab_client_channel: str,
+    schwab_client_function_id: str,
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct Preferences { streamer_info: Vec<StreamerInfo> }
+
+@derive(std.Json)
+priv struct Parameters {
+    @std.Json(rename: "Authorization", omit_empty)
+    authorization: Option<str>,
+    @std.Json(rename: "SchwabClientChannel", omit_empty)
+    channel: Option<str>,
+    @std.Json(rename: "SchwabClientFunctionId", omit_empty)
+    function_id: Option<str>,
+    @std.Json(omit_empty)
+    keys: Option<str>,
+    @std.Json(omit_empty)
+    fields: Option<str>,
+}
+
+@derive(std.Json)
+priv struct Request {
+    service: str,
+    command: str,
+    requestid: u64,
+    @std.Json(rename: "SchwabClientCustomerId")
+    customer_id: str,
+    @std.Json(rename: "SchwabClientCorrelId")
+    correl_id: str,
+    parameters: Parameters,
+}
+
+@derive(std.Json)
+priv struct Batch { requests: Vec<Request> }
+
+priv fn login_text(info: StreamerInfo, id: u64, access: str) -> str {
+    std.json.encode(Request {
+        service: "ADMIN",
+        command: "LOGIN",
+        requestid: id,
+        customer_id: info.schwab_client_customer_id.clone(),
+        correl_id: info.schwab_client_correl_id.clone(),
+        parameters: Parameters {
+            authorization: .Some(access.clone()),
+            channel: .Some(info.schwab_client_channel.clone()),
+            function_id: .Some(info.schwab_client_function_id.clone()),
+            keys: .None,
+            fields: .None,
+        },
+    })
+}
+
+/// `command` is `SUBS`, which replaces the service's symbols, or `UNSUBS`.
+priv fn subscription_text(info: StreamerInfo, id: u64, command: str, sub: Subscription) -> str {
+    let numbers: Vec<str> = []
+    for f in sub.fields { numbers.push("$f") }
+    std.json.encode(Batch { requests: [Request {
+        service: sub.service.wire_name(),
+        command: command.clone(),
+        requestid: id,
+        customer_id: info.schwab_client_customer_id.clone(),
+        correl_id: info.schwab_client_correl_id.clone(),
+        parameters: Parameters {
+            authorization: .None,
+            channel: .None,
+            function_id: .None,
+            keys: .Some(std.text.join(sub.keys, ",")),
+            fields: .Some(std.text.join(numbers, ",")),
+        },
+    }] })
+}
+
+/// what one message from the server held. heartbeats leave everything empty.
+priv struct Incoming {
+    updates: Vec<Update>,
+    /// the first refusal, as schwab's code and text.
+    refused: Option<(i64, str)>,
+    logged_in: bool,
+}
+
+/// 0 is success. 26 to 29 are success for SUBS, UNSUBS, ADD and VIEW.
+priv fn is_success(code: i64) -> bool { code == 0 || (code >= 26 && code <= 29) }
+
+priv fn parse_message(text: str) -> Incoming fails { std.json.Bad } {
+    let out = Incoming { updates: [], refused: .None, logged_in: false }
+    let doc = std.json.Cursor.new(text)
+    if doc.opt_field("response")? is .Some(found) {
+        let list = found
+        while list.next_elem()? is .Some(r) {
+            let content = r.field("content")?
+            let code = content.field("code")?.as_i64()?
+            if !is_success(code) {
+                if out.refused is .None { out.refused = .Some((code, content.str_or("msg", "")?)) }
+            } else if r.str_or("command", "")? == "LOGIN" {
+                out.logged_in = true
+            }
+        }
+    }
+    if doc.opt_field("data")? is .Some(found) {
+        let list = found
+        while list.next_elem()? is .Some(d) {
+            let service = d.field("service")?.as_str()?
+            let timestamp = d.i64_or("timestamp", 0)?
+            let items = d.field("content")?
+            while items.next_elem()? is .Some(item) {
+                let raw = item.raw()?
+                let json = std.text.from_utf8_slice(raw) catch { std.Malformed { .. } => continue }
+                out.updates.push(Update {
+                    service: service.clone(),
+                    key: item.str_or("key", "")?,
+                    timestamp,
+                    json,
+                })
+            }
+        }
+    }
+    out
+}

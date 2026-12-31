@@ -1,0 +1,93 @@
+namespace chuck
+
+priv const TOKEN_URL: str = "https://api.schwabapi.com/v1/oauth/token"
+/// schwab ends a refresh token seven days after login, and refreshing does not extend it.
+priv const REFRESH_LIFE_S: i64 = 604_800
+/// an access token this close to its end is replaced before use.
+priv const REFRESH_EARLY_S: i64 = 61
+/// longer than a token request may take, so a waiter outlasts a healthy holder.
+priv const LOCK_WAIT_S: i64 = 45
+
+/// what the token file holds. times are unix seconds.
+@derive(std.Json, std.Eq)
+priv struct Tokens {
+    access: str,
+    refresh: str,
+    access_expires: i64,
+    refresh_expires: i64,
+}
+
+/// schwab's answer from the token endpoint.
+@derive(std.Json)
+priv struct TokenReply {
+    access_token: str,
+    refresh_token: Option<str>,
+    expires_in: i64,
+}
+
+priv fn now_s() -> i64 needs { std.sys.Clock } { std.time.wall_ns() / 1_000_000_000 }
+
+priv fn encoded(s: str) -> str {
+    let out: str = ""
+    std.url.encode_component(mut out, s)
+    out
+}
+
+/// the page where the user signs in and approves the app.
+pub fn authorize_url(c: Config) -> str {
+    "https://api.schwabapi.com/v1/oauth/authorize?client_id=${encoded(c.app_key)}&redirect_uri=${encoded(c.callback_url)}"
+}
+
+/// takes the authorization code out of the url the browser was sent back to.
+priv fn code_from_callback(url: str) -> str fails { Error } {
+    let start = url.find("?") catch { NotFound {} => fail .NoCode }
+    let end = url.find("#") ?? url.len()
+    if end <= start { fail .NoCode }
+    let query = url[start + 1..end].clone()
+    for part in query.split("&") {
+        if !part.starts_with("code=") { continue }
+        let code: str = ""
+        std.url.decode_component(part[5..part.len()], mut code) catch { std.Malformed { .. } => fail .NoCode }
+        if code.is_empty() { fail .NoCode }
+        return code
+    }
+    fail .NoCode
+}
+
+/// posts one form to the token endpoint. never retried: an authorization code works only once.
+priv fn request_tokens(c: Config, form: str) -> TokenReply needs { http.Client } fails { Error } {
+    let basic = std.enc.base64_str("${c.app_key}:${c.app_secret.expose()}", .Standard)
+    let req = try {
+        http.ClientRequest.post(TOKEN_URL)
+            .with_text_body(form)
+            .with_header("Content-Type", "application/x-www-form-urlencoded")?
+            .with_header("Authorization", "Basic $basic")?
+    } catch {
+        _ => fail .Config("app_key or app_secret cannot be sent in a header"),
+    }
+    let res = http.Client.execute(req) catch { e => fail .Network(e.describe()) }
+    if !res.is_ok() { fail .Auth { status: res.status, body: body_text(res) } }
+    // the body holds tokens, so the decode error is dropped rather than passed on.
+    res.json<TokenReply>() catch { _ => fail .BadReply("unreadable token response") }
+}
+
+priv fn load_tokens(path: str) -> Option<Tokens> needs { std.sys.Fs } fails { Error } {
+    let found = std.sys.Fs.exists(path) catch { e => fail .Storage("$e") }
+    if !found { return .None }
+    let bytes = std.sys.Fs.read(path) catch { e => fail .Storage("$e") }
+    let tokens = std.json.decode_bytes<Tokens>(bytes) catch { _ => fail .Storage("$path is not a chuck token file") }
+    .Some(tokens)
+}
+
+priv fn save_tokens(path: str, t: Tokens) needs { std.sys.Fs } fails { Error } {
+    try {
+        let f = std.sys.AtomicFile.create(path, 0o600)?
+        {
+            errdefer f.abort()
+            f.write_all(std.json.encode(t))?
+        }
+        f.commit()?
+    } catch {
+        e => fail .Storage("$e"),
+    }
+}

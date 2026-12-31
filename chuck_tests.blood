@@ -1,0 +1,208 @@
+namespace chuck
+
+priv const DAY_S: i64 = 86_400
+
+priv fn test_config() -> Config {
+    Config { app_key: "key", app_secret: std.Redacted.new("secret"), token_file: "/tokens.json" }
+}
+
+/// signs in at time zero with an access token good for 30 minutes.
+priv fn signed_in() -> Client
+    needs { http.Client, http.ClientStubCtrl, std.sys.Clock, std.sys.Fs } fails { Error } {
+    http.ClientStubCtrl.on_post("/v1/oauth/token", 200, r#"{"access_token":"a1","refresh_token":"r1","expires_in":1800,"token_type":"Bearer"}"#)
+    let c = login(test_config(), "https://127.0.0.1/?code=C0.abc%40&session=x")?
+    http.ClientStubCtrl.clear_routes()
+    http.ClientStubCtrl.clear_requests()
+    c
+}
+
+priv fn sent_body(r: http.ClientRequest) -> str {
+    match r.body {
+        .Text { data } => data.clone(),
+        _ => "",
+    }
+}
+
+test "the authorize url escapes the callback" {
+    assert authorize_url(test_config()) ==
+        "https://api.schwabapi.com/v1/oauth/authorize?client_id=key&redirect_uri=https%3A%2F%2F127.0.0.1"
+}
+
+test "the code is found and unescaped" {
+    assert code_from_callback("https://127.0.0.1/?code=C0.abc%40&session=x")? == "C0.abc@"
+    assert code_from_callback("https://127.0.0.1/?session=x&code=z#frag")? == "z"
+}
+
+test "a callback without a code is refused" {
+    for url in ["", "https://127.0.0.1/", "https://127.0.0.1/?error=access_denied", "https://127.0.0.1/?code=", "https://x/#a?code=z"] {
+        assert (try code_from_callback(url)) is .Err(.NoCode)
+    }
+}
+
+test "a bad config is refused before anything is sent" {
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Test, std.sys.MemFs } {
+        let c = test_config()
+        c.callback_url = "http://127.0.0.1"
+        assert (try login(c, "https://127.0.0.1/?code=x")) is .Err(.Config(_))
+        assert http.ClientStubCtrl.request_count() == 0
+    }
+}
+
+test "login trades the code for tokens and saves them" {
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Test, std.sys.MemFs } {
+        http.ClientStubCtrl.on_post("/v1/oauth/token", 200, r#"{"access_token":"a1","refresh_token":"r1","expires_in":1800}"#)
+        let _ = login(test_config(), "https://127.0.0.1/?code=C0.abc%40&session=x")?
+        let sent = http.ClientStubCtrl.requests()
+        assert sent[0].headers.get("Authorization") == .Some("Basic a2V5OnNlY3JldA==")
+        assert sent[0].headers.get("Content-Type") == .Some("application/x-www-form-urlencoded")
+        assert sent_body(sent[0]) == "grant_type=authorization_code&code=C0.abc%40&redirect_uri=https%3A%2F%2F127.0.0.1"
+        let c = Client.open(test_config())?
+        assert c.tokens.access == "a1" && c.tokens.refresh == "r1"
+        assert c.login_expires_in() == 7 * DAY_S
+    }
+}
+
+test "a refused login reports the status and saves nothing" {
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Test, std.sys.MemFs } {
+        http.ClientStubCtrl.on_post("/v1/oauth/token", 400, "bad code")
+        assert (try login(test_config(), "https://127.0.0.1/?code=x")) is .Err(.Auth { status: 400, .. })
+        assert http.ClientStubCtrl.request_count() == 1
+        assert (try Client.open(test_config())) is .Err(.LoginRequired)
+    }
+}
+
+test "an unreadable token reply does not leak the tokens" {
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Test, std.sys.MemFs } {
+        http.ClientStubCtrl.on_post("/v1/oauth/token", 200, r#"{"access_token":"hunter2","expires_in":"soon"}"#)
+        let r = try login(test_config(), "https://127.0.0.1/?code=x")
+        assert r is .Err(_)
+        let .Err(e) = r else { return }
+        assert !"$e".contains("hunter2")
+    }
+}
+
+test "a fresh access token is used as is" {
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Test, std.sys.MemFs } {
+        let c = signed_in()?
+        http.ClientStubCtrl.on_get("/x", 200, "{}")
+        std.sys.Clock.Test.advance(std.time.seconds(1700))
+        let _ = c.get_raw("/x")?
+        let sent = http.ClientStubCtrl.requests()
+        assert sent.len() == 1
+        assert sent[0].headers.get("Authorization") == .Some("Bearer a1")
+    }
+}
+
+test "an access token about to end is refreshed and saved" {
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Test, std.sys.MemFs } {
+        let c = signed_in()?
+        http.ClientStubCtrl.on_post("/v1/oauth/token", 200, r#"{"access_token":"a2","refresh_token":"r1","expires_in":1800}"#)
+        http.ClientStubCtrl.on_get("/x", 200, "{}")
+        std.sys.Clock.Test.advance(std.time.seconds(1739))
+        let _ = c.get_raw("/x")?
+        let sent = http.ClientStubCtrl.requests()
+        assert sent.len() == 2
+        assert sent_body(sent[0]) == "grant_type=refresh_token&refresh_token=r1"
+        assert sent[1].headers.get("Authorization") == .Some("Bearer a2")
+        // refreshing must not push back the seven day limit.
+        let again = Client.open(test_config())?
+        assert again.tokens.access == "a2" && again.login_expires_in() == 7 * DAY_S - 1739
+    }
+}
+
+test "a token another client already refreshed is picked up from the file" {
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Test, std.sys.MemFs } {
+        let first = signed_in()?
+        let second = Client.open(test_config())?
+        http.ClientStubCtrl.on_post("/v1/oauth/token", 200, r#"{"access_token":"a2","expires_in":1800}"#)
+        http.ClientStubCtrl.on_get("/x", 200, "{}")
+        std.sys.Clock.Test.advance(std.time.seconds(1800))
+        let _ = first.get_raw("/x")?
+        let _ = second.get_raw("/x")?
+        let sent = http.ClientStubCtrl.requests()
+        // one refresh and two reads.
+        assert sent.len() == 3
+        assert sent[2].headers.get("Authorization") == .Some("Bearer a2")
+    }
+}
+
+test "after seven days the user must log in again" {
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Test, std.sys.MemFs } {
+        let c = signed_in()?
+        std.sys.Clock.Test.advance(std.time.seconds(7 * DAY_S))
+        assert (try c.get_raw("/x")) is .Err(.LoginRequired)
+        assert (try Client.open(test_config())) is .Err(.LoginRequired)
+        assert http.ClientStubCtrl.request_count() == 0
+    }
+}
+
+test "reads are retried on 503 but not on 400" {
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Test, std.sys.MemFs } {
+        let c = signed_in()?
+        http.ClientStubCtrl.on_get("/busy", 503, "later")
+        http.ClientStubCtrl.on_get("/bad", 400, "no")
+        assert (try c.get_raw("/busy")) is .Err(.Api { status: 503, .. })
+        assert http.ClientStubCtrl.request_count() == 4
+        http.ClientStubCtrl.clear_requests()
+        assert (try c.get_raw("/bad")) is .Err(.Api { status: 400, .. })
+        assert http.ClientStubCtrl.request_count() == 1
+    }
+}
+
+test "a corrupt token file is an error, not a silent logout" {
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Test, std.sys.MemFs } {
+        std.sys.write_text("/tokens.json", "{")?
+        assert (try Client.open(test_config())) is .Err(.Storage(_))
+    }
+}
+
+test "accounts and positions decode" {
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Test, std.sys.MemFs } {
+        let c = signed_in()?
+        http.ClientStubCtrl.on_get("/trader/v1/accounts/accountNumbers", 200, r#"[{"accountNumber":"123","hashValue":"ABC"}]"#)
+        http.ClientStubCtrl.on_get("/trader/v1/accounts", 200, r#"[{"securitiesAccount":{"type":"MARGIN","accountNumber":"123","roundTrips":0,"isDayTrader":false,"currentBalances":{"cashBalance":10.5,"liquidationValue":300},"positions":[{"longQuantity":2,"averagePrice":100.25,"instrument":{"assetType":"EQUITY","cusip":"1","symbol":"AAPL"}}]}}]"#)
+        assert c.account_ids()?[0].hash_value == "ABC"
+        let all = c.accounts(.Positions)?
+        assert all.len() == 1 && all[0].kind == "MARGIN"
+        assert all[0].current_balances is .Some(_)
+        let .Some(b) = all[0].current_balances else { return }
+        assert b.cash_balance == .Some(10.5) && b.liquidation_value == .Some(300.0) && b.equity is .None
+        assert all[0].positions[0].instrument.symbol == "AAPL" && all[0].positions[0].long_quantity == 2.0
+        assert http.ClientStubCtrl.requests()[1].url.ends_with("/trader/v1/accounts?fields=positions")
+    }
+}
+
+test "quotes decode and unknown symbols are listed apart" {
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Test, std.sys.MemFs } {
+        let c = signed_in()?
+        http.ClientStubCtrl.on_get("/marketdata/v1/quotes", 200, r#"{"AAPL":{"assetMainType":"EQUITY","realtime":true,"symbol":"AAPL","quote":{"bidPrice":234.86,"lastPrice":234.87,"totalVolume":46430718,"quoteTime":1729295935436}},"errors":{"invalidSymbols":["NOPE"]}}"#)
+        let q = c.quotes(["AAPL", "$$SPX", "/ES", "NOPE"])?
+        assert q.found.len() == 1 && q.invalid.len() == 1 && q.invalid[0] == "NOPE"
+        assert q.found[0].prices.last_price == .Some(234.87)
+        assert q.found[0].prices.quote_time == .Some(1_729_295_935_436)
+        assert q.found[0].prices.ask_price is .None
+        assert http.ClientStubCtrl.requests()[0].url.ends_with("?symbols=AAPL%2C%24SPX%2C%2FES%2CNOPE&fields=quote")
+    }
+}
+
+test "one unknown symbol is None" {
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Test, std.sys.MemFs } {
+        let c = signed_in()?
+        http.ClientStubCtrl.on_get("/marketdata/v1/quotes", 200, r#"{"errors":{"invalidSymbols":["NOPE"]}}"#)
+        assert c.quote("NOPE")? is .None
+    }
+}
+
+test "only the owner can read the token file, even when it replaces an open one" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("chuck")?
+        defer dir.close_quiet()
+        let path = std.path.join(dir.path(), "tokens.json")
+        let tokens = Tokens { access: "a", refresh: "r", access_expires: 1, refresh_expires: 2 }
+        // write_text leaves the file readable by others under the usual umask.
+        std.sys.write_text(path, "{}")?
+        save_tokens(path, tokens)?
+        assert std.sys.Fs.stat(path)?.mode & 0o777 == 0o600
+        assert load_tokens(path)? == .Some(tokens)
+    }
+}

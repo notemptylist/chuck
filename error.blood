@@ -1,0 +1,24 @@
+namespace chuck
+
+/// everything that can go wrong. no variant ever holds a token or the app secret.
+@derive(std.Eq, std.Show)
+pub enum Error {
+    /// a [[Config]] value is missing or malformed.
+    Config(str),
+    /// there is no usable refresh token. send the user through [[authorize_url]] and [[login]].
+    LoginRequired,
+    /// the pasted callback url holds no authorization code.
+    NoCode,
+    /// schwab refused to issue tokens.
+    Auth { status: u16, body: str },
+    /// schwab answered an api call with an error status.
+    Api { status: u16, body: str },
+    /// the streaming server refused a login or a subscription.
+    Stream { code: i64, message: str },
+    /// the request got no complete answer.
+    Network(str),
+    /// the answer was not the json we expected.
+    BadReply(str),
+    /// the token file could not be read, written or locked.
+    Storage(str),
+}

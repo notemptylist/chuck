@@ -1,0 +1,20 @@
+#!/usr/bin/env bash
+# runs a command with the schwab app credentials from kubernetes in its environment.
+# nothing is printed or written to disk.
+#
+#     scripts/with-kube-creds blood run quotes_example.main -- login
+set -euo pipefail
+
+namespace=${CHUCK_KUBE_NAMESPACE:-bluerock}
+secret=${CHUCK_KUBE_SECRET:-schwab-creds}
+
+# one read, so the three values always belong together.
+json=$(kubectl -n "$namespace" --request-timeout=15s get secret "$secret" -o json)
+field() { jq -er --arg k "$1" '.data[$k] | @base64d | rtrimstr("\n")' <<<"$json"; }
+
+SCHWAB_APP_KEY=$(field app_key)
+SCHWAB_APP_SECRET=$(field app_secret)
+SCHWAB_CALLBACK_URL=$(field callback_url)
+export SCHWAB_APP_KEY SCHWAB_APP_SECRET SCHWAB_CALLBACK_URL
+unset json
+exec "$@"
