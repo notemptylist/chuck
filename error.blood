@@ -15,6 +15,11 @@ pub enum Error {
     Api { status: u16, body: str },
     /// the streaming server refused a login or a subscription.
     Stream { code: i64, message: str },
+    /// the order is malformed. nothing was sent.
+    BadOrder(str),
+    /// no clear answer came back, so the order may or may not have gone through. never just send it
+    /// again: look at [[Client.orders]] first.
+    OrderUncertain(str),
     /// the request got no complete answer.
     Network(str),
     /// the answer was not the json we expected.
