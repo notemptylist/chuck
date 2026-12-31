@@ -1,0 +1,151 @@
+namespace chuck
+
+priv fn dec(s: str) -> decimal.Decimal fails { std.Malformed, std.Overflow } { decimal.Decimal.parse(s)? }
+
+priv const ORDERS: str = "/trader/v1/accounts/H/orders"
+
+test "a limit order keeps its exact price" {
+    let o = NewOrder.single(.Buy, 4, "INTC", .Limit(dec("10.00")?))
+    assert order_json(o) ==
+        r#"{"orderType":"LIMIT","session":"NORMAL","duration":"DAY","orderStrategyType":"SINGLE","price":"10.00","orderLegCollection":[{"instruction":"BUY","quantity":4,"instrument":{"symbol":"INTC","assetType":"EQUITY"}}]}"#
+}
+
+test "a market order carries no price" {
+    let json = order_json(NewOrder.single(.Sell, 1, "AMD", .Market))
+    assert json.contains(r#""orderType":"MARKET""#) && !json.contains("rice\":")
+}
+
+test "stop and limit prices are not swapped" {
+    let json = order_json(NewOrder.single(.Sell, 2, "ABC", .StopLimit { stop: dec("37.03")?, limit: dec("37.00")? }))
+    assert json.contains(r#""price":"37.00","stopPrice":"37.03""#)
+}
+
+test "an option spread is sent leg by leg" {
+    let o = NewOrder {
+        legs: [
+            Leg { side: .BuyToOpen, quantity: 2, symbol: "XYZ   240315P00045000" },
+            Leg { side: .SellToOpen, quantity: 2, symbol: "XYZ   240315P00043000" },
+        ],
+        pricing: .NetDebit(dec("0.10")?),
+        lasts: .UntilCanceled,
+    }
+    o.validate()?
+    let json = order_json(o)
+    assert json.contains(r#""orderType":"NET_DEBIT""#) && json.contains(r#""duration":"GOOD_TILL_CANCEL""#)
+    assert json.contains(r#"{"instruction":"SELL_TO_OPEN","quantity":2,"instrument":{"symbol":"XYZ   240315P00043000","assetType":"OPTION"}}"#)
+}
+
+test "nonsense orders are refused before anything is sent" {
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Test, std.sys.MemFs } {
+        let c = signed_in()?
+        let limit: Pricing = .Limit(dec("1")?)
+        let bad: Vec<NewOrder> = [
+            NewOrder { legs: [], pricing: .Market },
+            NewOrder.single(.Buy, 0, "AMD", limit),
+            NewOrder.single(.Buy, 1, "", limit),
+            NewOrder.single(.Buy, 1, "AMD", .Limit(dec("0")?)),
+            NewOrder.single(.Buy, 1, "AMD", .Limit(dec("-5")?)),
+            // a stock side on an option, and the other way round.
+            NewOrder.single(.Buy, 1, "AAPL  240517P00190000", limit),
+            NewOrder.single(.BuyToOpen, 1, "AAPL", limit),
+            NewOrder.single(.Buy, 1, "AMD", .NetDebit(dec("1")?)),
+        ]
+        for o in bad { assert (try c.place_order("H", o)) is .Err(.BadOrder(_)) }
+        assert http.ClientStubCtrl.request_count() == 0
+    }
+}
+
+test "placing sends one authorized post and returns the id" {
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Test, std.sys.MemFs } {
+        let c = signed_in()?
+        let headers = http.ClientHeaders.new()
+        headers.set("Location", "https://api.schwabapi.com/trader/v1/accounts/H/orders/1002003004005")?
+        http.ClientStubCtrl.add_route(http.StubRoute.ok(.Post, .Exact { path: ORDERS }, 201, move headers, []))
+        assert c.place_order("H", NewOrder.single(.Buy, 1, "INTC", .Limit(dec("10.00")?)))? == .Some(1_002_003_004_005)
+        let sent = http.ClientStubCtrl.requests()
+        assert sent.len() == 1 && sent[0].headers.get("Authorization") == .Some("Bearer a1")
+    }
+}
+
+test "an accepted order without an address has no id" {
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Test, std.sys.MemFs } {
+        let c = signed_in()?
+        http.ClientStubCtrl.on_post(ORDERS, 201, "")
+        assert c.place_order("H", NewOrder.single(.Buy, 1, "INTC", .Market))? is .None
+    }
+}
+
+test "a lost reply is uncertain and is never sent again" {
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Test, std.sys.MemFs } {
+        let c = signed_in()?
+        let order = NewOrder.single(.Buy, 1, "INTC", .Market)
+        let failures: Vec<http.RequestError> = [
+            .Timeout { phase: .Header }, .Timeout { phase: .Total }, .Transport { detail: "reset" }, .BodyRead { detail: "cut" }, .Cancelled,
+        ]
+        for f in failures {
+            http.ClientStubCtrl.clear_routes()
+            http.ClientStubCtrl.clear_requests()
+            http.ClientStubCtrl.on_error(.Post, .Any, f.clone())
+            assert (try c.place_order("H", order)) is .Err(.OrderUncertain(_))
+            assert http.ClientStubCtrl.request_count() == 1
+        }
+        for status in [500u16, 502, 503, 504] {
+            http.ClientStubCtrl.clear_routes()
+            http.ClientStubCtrl.clear_requests()
+            http.ClientStubCtrl.on_post(ORDERS, status, "oops")
+            assert (try c.place_order("H", order)) is .Err(.OrderUncertain(_))
+            assert http.ClientStubCtrl.request_count() == 1
+        }
+    }
+}
+
+test "an order that never left is a plain network error" {
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Test, std.sys.MemFs } {
+        let c = signed_in()?
+        http.ClientStubCtrl.on_error(.Post, .Any, .Connect { detail: "refused" })
+        assert (try c.place_order("H", NewOrder.single(.Buy, 1, "INTC", .Market))) is .Err(.Network(_))
+        assert http.ClientStubCtrl.request_count() == 1
+    }
+}
+
+test "a refused order reports why" {
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Test, std.sys.MemFs } {
+        let c = signed_in()?
+        http.ClientStubCtrl.on_post(ORDERS, 400, "no funds")
+        assert (try c.place_order("H", NewOrder.single(.Buy, 1, "INTC", .Market))) == .Err(.Api { status: 400, body: "no funds" })
+    }
+}
+
+test "cancelling sends one delete, uncertain if it gets lost" {
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Test, std.sys.MemFs } {
+        let c = signed_in()?
+        http.ClientStubCtrl.on_delete("/trader/v1/accounts/H/orders/7", 200, "")
+        http.ClientStubCtrl.on_delete("/trader/v1/accounts/H/orders/8", 503, "")
+        c.cancel_order("H", 7)?
+        assert (try c.cancel_order("H", 8)) is .Err(.OrderUncertain(_))
+        assert http.ClientStubCtrl.request_count() == 2
+    }
+}
+
+test "a preview goes to the preview address and lists what is wrong" {
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Test, std.sys.MemFs } {
+        let c = signed_in()?
+        http.ClientStubCtrl.on_post("/trader/v1/accounts/H/previewOrder", 200, r#"{"orderId":0,"orderStrategy":{"orderBalance":{"orderValue":10.0,"projectedCommission":0.0}},"orderValidationResult":{"rejects":[{"activityMessage":"too far away","originalSeverity":"REJECT"}]}}"#)
+        let p = c.preview_order("H", NewOrder.single(.Buy, 1, "AMD", .Limit(dec("10.00")?)))?
+        assert p.rejects.len() == 1 && p.rejects[0] == "too far away" && p.warnings.is_empty()
+        assert p.order_value == .Some(dec("10")?) && p.commission == .Some(dec("0")?)
+        assert http.ClientStubCtrl.requests()[0].url.ends_with("/previewOrder")
+    }
+}
+
+test "orders decode, with nested children" {
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Test, std.sys.MemFs } {
+        let c = signed_in()?
+        http.ClientStubCtrl.on_get(ORDERS, 200, r#"[{"session":"NORMAL","duration":"DAY","orderType":"LIMIT","quantity":1.0,"filledQuantity":0.0,"price":10.01,"orderLegCollection":[{"orderLegType":"EQUITY","legId":1,"instrument":{"assetType":"EQUITY","symbol":"INTC","instrumentId":5},"instruction":"BUY","quantity":1.0}],"orderId":1002003004005,"cancelable":true,"status":"WORKING","childOrderStrategies":[{"orderId":6,"status":"AWAITING_PARENT_ORDER"}]}]"#)
+        let all = c.orders("H", std.time.Timestamp { ns: 0 }, std.time.Timestamp { ns: 1_765_081_984_668_000_000 })?
+        assert all[0].order_id == .Some(1_002_003_004_005) && all[0].price == .Some(dec("10.01")?)
+        assert all[0].legs[0].instrument.symbol == "INTC" && all[0].children[0].order_id == .Some(6)
+        assert http.ClientStubCtrl.requests()[0].url.ends_with(
+            "?fromEnteredTime=1970-01-01T00%3A00%3A00.000Z&toEnteredTime=2025-12-07T04%3A33%3A04.668Z")
+    }
+}

@@ -1,9 +1,13 @@
-/// signs in to schwab and prints prices. read-only: it cannot trade.
+/// signs in to schwab and prints prices and orders. it has no command that trades.
 ///
 ///     export SCHWAB_APP_KEY=... SCHWAB_APP_SECRET=...
 ///     blood run quotes_example.main -- login
 ///     blood run quotes_example.main -- AAPL MSFT
 ///     blood run quotes_example.main -- watch AAPL MSFT
+///     blood run quotes_example.main -- orders
+///     blood run quotes_example.main -- preview buy 1 AAPL 10.00
+///
+/// `preview` asks schwab to check a limit order without placing it.
 ///
 /// set SCHWAB_CALLBACK_URL if the app is not registered with https://127.0.0.1.
 namespace quotes_example
@@ -52,10 +56,53 @@ priv fn watch(mut client: chuck.Client, symbols: [str])
     }
 }
 
+/// the hash of the first linked account.
+priv fn first_account(mut client: chuck.Client) -> str
+    needs { http.Client, std.sys.Clock, std.sys.Fs } fails { Usage, chuck.Error } {
+    let ids = client.account_ids()?
+    if ids.is_empty() { fail Usage { message: "no linked accounts" } }
+    ids[0].hash_value.clone()
+}
+
+/// prints the last 30 days of orders.
+priv fn list_orders(mut client: chuck.Client)
+    needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { Usage, chuck.Error, std.sys.IoError } {
+    let now = std.sys.Clock.wall()
+    let from = std.time.Timestamp { ns: now.ns - 30 * 86_400 * 1_000_000_000 }
+    let orders = client.orders(first_account(mut client)?, from, now)?
+    for o in orders {
+        let price = if o.price is .Some(p) { "$p" } else { "-" }
+        for leg in o.legs {
+            std.sys.Stdio.write_out("${o.status ?? "?"}  ${leg.instruction} ${leg.quantity} ${leg.instrument.symbol} at $price\n")?
+        }
+    }
+    std.sys.Stdio.eprintln("${orders.len()} orders in the last 30 days")
+}
+
+priv fn preview(mut client: chuck.Client, args: [str])
+    needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { Usage, chuck.Error, std.sys.IoError } {
+    if args.len != 4 { fail Usage { message: "usage: preview buy|sell COUNT SYMBOL PRICE" } }
+    let side: chuck.Side = match args[0] {
+        "buy" => .Buy,
+        "sell" => .Sell,
+        _ => fail Usage { message: "say buy or sell" },
+    }
+    let count = std.num.parse_u64(args[1]) catch { _ => fail Usage { message: "bad count: ${args[1]}" } }
+    let price = decimal.Decimal.parse_exact(args[3]) catch { _ => fail Usage { message: "bad price: ${args[3]}" } }
+    let order = chuck.NewOrder.single(side, count, args[2], .Limit(price))
+    let p = client.preview_order(first_account(mut client)?, order)?
+    if p.order_value is .Some(v) { std.sys.Stdio.write_out("value $v\n")? }
+    if p.commission is .Some(v) { std.sys.Stdio.write_out("commission $v\n")? }
+    for w in p.warnings { std.sys.Stdio.write_out("warning: $w\n")? }
+    for r in p.rejects { std.sys.Stdio.write_out("would be rejected: $r\n")? }
+    if p.rejects.is_empty() { std.sys.Stdio.write_out("would be accepted\n")? }
+    std.sys.Stdio.eprintln("nothing was placed.")
+}
+
 priv fn run(args: [str])
     needs { http.Client, http.HostLookup, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots, tls.Tls }
     fails { Usage, chuck.Error, std.sys.IoError, std.Malformed } {
-    if args.len == 0 { fail Usage { message: "usage: login | SYMBOL... | watch SYMBOL..." } }
+    if args.len == 0 { fail Usage { message: "usage: login | SYMBOL... | watch SYMBOL... | orders | preview buy|sell COUNT SYMBOL PRICE" } }
     let config = load_config()?
     if args[0] == "login" {
         std.sys.Stdio.eprintln("open this page and approve the app:\n\n${chuck.authorize_url(config)}\n")
@@ -66,6 +113,8 @@ priv fn run(args: [str])
     }
     let client = chuck.Client.open(move config)?
     if args[0] == "watch" { return watch(mut client, args[1..args.len])? }
+    if args[0] == "orders" { return list_orders(mut client)? }
+    if args[0] == "preview" { return preview(mut client, args[1..args.len])? }
     let quotes = client.quotes(args)?
     for q in quotes.found {
         std.sys.Stdio.write_out("${q.symbol}  last ${show(q.prices.last_price)}  bid ${show(q.prices.bid_price)}  ask ${show(q.prices.ask_price)}\n")?
@@ -89,6 +138,8 @@ priv fn report(args: [str]) -> Option<str>
         chuck.Error.Auth { status, body } => .Some("schwab refused the login ($status): $body"),
         chuck.Error.Api { status, body } => .Some("schwab answered $status: $body"),
         chuck.Error.Stream { code, message } => .Some("the stream refused us ($code): $message"),
+        chuck.Error.BadOrder(why) => .Some("bad order: $why"),
+        chuck.Error.OrderUncertain(why) => .Some("the order may or may not have gone through: $why"),
         chuck.Error.Network(why) => .Some("network: $why"),
         chuck.Error.BadReply(why) => .Some("unexpected reply: $why"),
         chuck.Error.Storage(why) => .Some("token file: $why"),

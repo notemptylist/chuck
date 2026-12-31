@@ -1,0 +1,341 @@
+namespace chuck
+
+/// what a leg does. stocks use the first four, options the last four.
+@derive(Copy, std.Eq, std.Show)
+pub enum Side {
+    Buy,
+    Sell,
+    SellShort,
+    BuyToCover,
+    BuyToOpen,
+    SellToClose,
+    SellToOpen,
+    BuyToClose,
+}
+
+priv fn Side.is_option(s: Side) -> bool {
+    match s {
+        .Buy | .Sell | .SellShort | .BuyToCover => false,
+        .BuyToOpen | .SellToClose | .SellToOpen | .BuyToClose => true,
+    }
+}
+
+priv fn Side.wire_name(s: Side) -> str {
+    match s {
+        .Buy => "BUY",
+        .Sell => "SELL",
+        .SellShort => "SELL_SHORT",
+        .BuyToCover => "BUY_TO_COVER",
+        .BuyToOpen => "BUY_TO_OPEN",
+        .SellToClose => "SELL_TO_CLOSE",
+        .SellToOpen => "SELL_TO_OPEN",
+        .BuyToClose => "BUY_TO_CLOSE",
+    }
+}
+
+/// one stock or option in an order. the side decides which of the two it is.
+@derive(std.Eq, std.Show)
+pub struct Leg {
+    pub side: Side,
+    /// shares, or contracts for an option.
+    pub quantity: u64,
+    /// options use schwab's 21 character form, such as `AAPL  240517P00190000`.
+    pub symbol: str,
+}
+
+/// how the order is priced. there is no default, so a market order is always spelled out.
+@derive(Copy, std.Eq, std.Show)
+pub enum Pricing {
+    Market,
+    Limit(decimal.Decimal),
+    Stop(decimal.Decimal),
+    StopLimit { stop: decimal.Decimal, limit: decimal.Decimal },
+    /// the most to pay for a spread.
+    NetDebit(decimal.Decimal),
+    /// the least to receive for a spread.
+    NetCredit(decimal.Decimal),
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum Session { Normal, Morning, Evening, Seamless }
+
+@derive(Copy, std.Eq, std.Show)
+pub enum Lasts { Day, UntilCanceled, FillOrKill }
+
+/// an order to preview or place.
+@derive(std.Eq, std.Show)
+pub struct NewOrder {
+    pub legs: Vec<Leg>,
+    pub pricing: Pricing,
+    pub session: Session = .Normal,
+    pub lasts: Lasts = .Day,
+}
+
+/// an order for a single stock or option.
+pub fn NewOrder.single(side: Side, quantity: u64, symbol: str, pricing: Pricing) -> NewOrder {
+    NewOrder { legs: [Leg { side, quantity, symbol: symbol.clone() }], pricing }
+}
+
+/// refuses an order that cannot mean what was intended. schwab checks the rest.
+pub fn NewOrder.validate(o: NewOrder) fails { Error } {
+    if o.legs.is_empty() { fail .BadOrder("the order has no legs") }
+    for leg in o.legs {
+        if leg.quantity == 0 { fail .BadOrder("${leg.symbol}: quantity is zero") }
+        if leg.symbol.is_empty() { fail .BadOrder("a leg has no symbol") }
+        if leg.side.is_option() != (leg.symbol.len() == 21) {
+            fail .BadOrder("${leg.symbol}: ${leg.side.wire_name()} does not fit this kind of symbol")
+        }
+    }
+    let prices: Vec<decimal.Decimal> = match o.pricing {
+        .Market => [],
+        .Limit(p) | .Stop(p) | .NetDebit(p) | .NetCredit(p) => [p],
+        .StopLimit { stop, limit } => [stop, limit],
+    }
+    for p in prices { if !p.is_positive() { fail .BadOrder("the price must be above zero") } }
+    let is_net = o.pricing is .NetDebit(_) | .NetCredit(_)
+    if is_net != (o.legs.len() > 1) { fail .BadOrder("net prices are for orders with several legs, and only those") }
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct WireInstrument { symbol: str, asset_type: str }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct WireLeg { instruction: str, quantity: u64, instrument: WireInstrument }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct WireOrder {
+    order_type: str,
+    session: str,
+    duration: str,
+    order_strategy_type: str,
+    // decimals are encoded as strings, which schwab accepts and which cannot be rounded on the way.
+    @std.Json(omit_empty)
+    price: Option<decimal.Decimal>,
+    @std.Json(omit_empty)
+    stop_price: Option<decimal.Decimal>,
+    order_leg_collection: Vec<WireLeg>,
+}
+
+priv fn order_json(o: NewOrder) -> str {
+    let (order_type, price, stop_price): (str, Option<decimal.Decimal>, Option<decimal.Decimal>) = match o.pricing {
+        .Market => ("MARKET", .None, .None),
+        .Limit(p) => ("LIMIT", .Some(p), .None),
+        .Stop(p) => ("STOP", .None, .Some(p)),
+        .StopLimit { stop, limit } => ("STOP_LIMIT", .Some(limit), .Some(stop)),
+        .NetDebit(p) => ("NET_DEBIT", .Some(p), .None),
+        .NetCredit(p) => ("NET_CREDIT", .Some(p), .None),
+    }
+    let legs: Vec<WireLeg> = []
+    for leg in o.legs {
+        legs.push(WireLeg {
+            instruction: leg.side.wire_name(),
+            quantity: leg.quantity,
+            instrument: WireInstrument {
+                symbol: leg.symbol.clone(),
+                asset_type: if leg.side.is_option() { "OPTION" } else { "EQUITY" },
+            },
+        })
+    }
+    std.json.encode(WireOrder {
+        order_type,
+        session: match o.session {
+            .Normal => "NORMAL",
+            .Morning => "AM",
+            .Evening => "PM",
+            .Seamless => "SEAMLESS",
+        },
+        duration: match o.lasts {
+            .Day => "DAY",
+            .UntilCanceled => "GOOD_TILL_CANCEL",
+            .FillOrKill => "FILL_OR_KILL",
+        },
+        order_strategy_type: "SINGLE",
+        price,
+        stop_price,
+        order_leg_collection: legs,
+    })
+}
+
+/// whether a failed request certainly never reached schwab.
+priv fn never_sent(e: http.ClientError) -> bool {
+    match e {
+        .Request { kind, .. } => match kind {
+            .InvalidUrl(_) | .InvalidHeader(_) | .Insecure | .PrivateAddress { .. } | .Connect(_) | .Dns { .. } => true,
+            .Timeout(phase) => phase is .Connect,
+            _ => false,
+        },
+        .Response { .. } => false,
+    }
+}
+
+/// sends a request that must not happen twice. there are no retries here, and must never be:
+/// a lost reply does not mean a lost order.
+priv fn send_once(mut c: Client, method: http.Method, path: str, body: Option<str>) -> http.ClientResponse
+    needs { http.Client, std.sys.Clock, std.sys.Fs } fails { Error } {
+    refresh_if_due(mut c)?
+    let req = http.ClientRequest.new(method, "$API$path").with_bearer(c.tokens.access) catch {
+        _ => fail .BadReply("schwab issued an unusable access token"),
+    }
+    if body is .Some(json) { req = req.with_json_body(json) }
+    let res = http.Client.execute(req) catch {
+        e => {
+            if never_sent(e) { fail .Network(e.describe()) }
+            fail .OrderUncertain(e.describe())
+        },
+    }
+    // a gateway can fail after the order was passed on.
+    if res.status >= 500 { fail .OrderUncertain("schwab answered ${res.status}: ${body_text(res)}") }
+    if !res.is_ok() { fail .Api { status: res.status, body: body_text(res) } }
+    res
+}
+
+/// what schwab says would happen to an order.
+@derive(std.Eq, std.Show)
+pub struct Preview {
+    /// reasons schwab would refuse it. empty means it would be accepted.
+    pub rejects: Vec<str>,
+    pub warnings: Vec<str>,
+    pub order_value: Option<decimal.Decimal>,
+    pub commission: Option<decimal.Decimal>,
+    /// everything schwab answered.
+    pub json: str,
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct Finding { activity_message: str = "" }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct Findings {
+    rejects: Vec<Finding> = [],
+    warns: Vec<Finding> = [],
+    reviews: Vec<Finding> = [],
+    alerts: Vec<Finding> = [],
+}
+
+@derive(std.Json, Copy)
+@std.Json(rename_all: "camelCase")
+priv struct OrderBalance { order_value: Option<decimal.Decimal>, projected_commission: Option<decimal.Decimal> }
+
+@derive(std.Json, Copy)
+@std.Json(rename_all: "camelCase")
+priv struct PreviewStrategy { order_balance: Option<OrderBalance> }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct PreviewReply { order_strategy: PreviewStrategy, order_validation_result: Findings }
+
+priv fn parse_preview(json: str) -> Preview fails { std.json.Bad } {
+    let r = std.json.decode<PreviewReply>(json)?
+    let found = r.order_validation_result
+    let rejects: Vec<str> = []
+    for f in found.rejects { rejects.push(f.activity_message.clone()) }
+    let warnings: Vec<str> = []
+    for f in found.warns { warnings.push(f.activity_message.clone()) }
+    for f in found.reviews { warnings.push(f.activity_message.clone()) }
+    for f in found.alerts { warnings.push(f.activity_message.clone()) }
+    let out = Preview { rejects, warnings, order_value: .None, commission: .None, json: json.clone() }
+    if r.order_strategy.order_balance is .Some(b) {
+        out.order_value = b.order_value
+        out.commission = b.projected_commission
+    }
+    out
+}
+
+/// asks schwab to check an order without placing it.
+pub fn Client.preview_order(mut c: Client, hash: str, order: NewOrder) -> Preview
+    needs { http.Client, std.sys.Clock, std.sys.Fs } fails { Error } {
+    order.validate()?
+    let res = send_once(mut c, .Post, "/trader/v1/accounts/${encoded(hash)}/previewOrder", .Some(order_json(order))) catch {
+        // a preview changes nothing, so there is nothing to be uncertain about.
+        Error.OrderUncertain(why) => fail .Network(why),
+        e => fail e,
+    }
+    parse_preview(body_text(res)) catch { e => fail .BadReply("preview: ${e.format()}") }
+}
+
+/// **places a real order.** returns its id, or `None` if schwab accepted it without giving one, as it
+/// does for some orders that fill at once.
+///
+/// the request is sent once and never retried. on `OrderUncertain`, look at [[Client.orders]] before
+/// doing anything else.
+pub fn Client.place_order(mut c: Client, hash: str, order: NewOrder) -> Option<u64>
+    needs { http.Client, std.sys.Clock, std.sys.Fs } fails { Error } {
+    order.validate()?
+    let res = send_once(mut c, .Post, "/trader/v1/accounts/${encoded(hash)}/orders", .Some(order_json(order)))?
+    let .Some(location) = res.header("Location") else { return .None }
+    order_id_from(location)
+}
+
+/// the order's address ends in its id.
+priv fn order_id_from(location: str) -> Option<u64> {
+    let parts = location.split("/")
+    if parts.is_empty() { return .None }
+    try std.num.parse_u64(parts[parts.len() - 1])
+}
+
+/// asks schwab to cancel an order. it may still fill first, so check [[Client.order]] afterwards.
+pub fn Client.cancel_order(mut c: Client, hash: str, id: u64)
+    needs { http.Client, std.sys.Clock, std.sys.Fs } fails { Error } {
+    let _ = send_once(mut c, .Delete, "/trader/v1/accounts/${encoded(hash)}/orders/$id", .None)?
+}
+
+/// an order schwab knows about.
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(rename_all: "camelCase")
+pub struct Order {
+    /// absent on a group whose children are the real orders.
+    pub order_id: Option<u64>,
+    /// such as `WORKING`, `FILLED`, `CANCELED` or `REJECTED`.
+    pub status: Option<str>,
+    /// why it was rejected, for example.
+    pub status_description: Option<str>,
+    pub order_type: Option<str>,
+    pub session: Option<str>,
+    pub duration: Option<str>,
+    pub quantity: Option<decimal.Decimal>,
+    pub filled_quantity: Option<decimal.Decimal>,
+    pub remaining_quantity: Option<decimal.Decimal>,
+    pub price: Option<decimal.Decimal>,
+    pub stop_price: Option<decimal.Decimal>,
+    pub entered_time: Option<str>,
+    pub close_time: Option<str>,
+    pub cancelable: Option<bool>,
+    @std.Json(rename: "orderLegCollection")
+    pub legs: Vec<OrderLeg> = [],
+    /// orders that depend on this one.
+    @std.Json(rename: "childOrderStrategies")
+    pub children: Vec<Order> = [],
+}
+
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(rename_all: "camelCase")
+pub struct OrderLeg {
+    pub instruction: str,
+    pub quantity: decimal.Decimal,
+    pub instrument: Instrument,
+}
+
+/// schwab wants milliseconds and a `Z`.
+priv fn schwab_time(t: std.time.Timestamp) -> str {
+    let s = std.time.format_civil(std.time.utc(t), "%FT%T.%N")
+    // cuts nine digits of a second down to three.
+    "${s[0..s.len() - 6]}Z"
+}
+
+/// orders entered between two times, at most a year apart.
+pub fn Client.orders(mut c: Client, hash: str, from: std.time.Timestamp, to: std.time.Timestamp) -> Vec<Order>
+    needs { http.Client, std.sys.Clock, std.sys.Fs } fails { Error } {
+    let range = "fromEnteredTime=${encoded(schwab_time(from))}&toEnteredTime=${encoded(schwab_time(to))}"
+    get_json<Vec<Order>>(mut c, "/trader/v1/accounts/${encoded(hash)}/orders?$range")?
+}
+
+/// one order.
+pub fn Client.order(mut c: Client, hash: str, id: u64) -> Order
+    needs { http.Client, std.sys.Clock, std.sys.Fs } fails { Error } {
+    get_json<Order>(mut c, "/trader/v1/accounts/${encoded(hash)}/orders/$id")?
+}

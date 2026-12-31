@@ -55,7 +55,7 @@ priv fn is_fresh(t: Tokens) -> bool needs { std.sys.Clock } { t.access_expires -
 ///
 /// the lock covers the whole exchange, so processes sharing a token file refresh one at a time and
 /// the later ones pick up what the first one saved.
-priv fn Client.refresh_if_due(mut c: Client) needs { http.Client, std.sys.Clock, std.sys.Fs } fails { Error } {
+priv fn refresh_if_due(mut c: Client) needs { http.Client, std.sys.Clock, std.sys.Fs } fails { Error } {
     if is_fresh(c.tokens) { return }
     let lock = lock_tokens(c.config.token_file)?
     defer lock.release()
@@ -80,7 +80,7 @@ priv fn body_text(res: http.ClientResponse) -> str {
 /// `path` starts with `/` and is already url-encoded. use it for endpoints chuck does not wrap yet.
 pub fn Client.get_raw(mut c: Client, path: str) -> str
     needs { http.Client, std.sys.Clock, std.sys.Fs } fails { Error } {
-    c.refresh_if_due()?
+    refresh_if_due(mut c)?
     let req = http.ClientRequest.get("$API$path").with_bearer(c.tokens.access) catch {
         _ => fail .BadReply("schwab issued an unusable access token"),
     }
