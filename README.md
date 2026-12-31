@@ -72,7 +72,7 @@ let until_canceled: chuck.NewOrder = .Single(chuck.Ticket { legs, pricing, lasts
 - Schwab accepted previews of trailing stops, closing orders, one-cancels-other and brackets. None has been placed for real. `probe AAPL LOW HIGH` in the example previews each kind.
 - The preview of a one-cancels-other has no `order_value` or `commission`.
 
-**Coming from 0.1.0:** `NewOrder { legs, pricing, ... }` is now `.Single(chuck.Ticket { legs, pricing, ... })`. `NewOrder.single(...)` is unchanged. `Pricing` and `Error` have new cases, so a `match` on them needs updating. A 429 is now `RateLimited`, not `Api` or `Auth`.
+**Coming from 0.1.0:** some types changed. See the [changelog](CHANGELOG.md).
 
 ## Setup
 

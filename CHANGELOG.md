@@ -1,0 +1,29 @@
+# Changelog
+
+Until 1.0, a new middle number (0.1 to 0.2) may break callers, and **Breaking** says how. A new last number does not.
+
+## 0.2.0 (2026-12-31)
+
+### Breaking
+
+- `NewOrder` is now one order or a group. `NewOrder { legs, pricing, ... }` becomes `.Single(chuck.Ticket { legs, pricing, ... })`. `NewOrder.single(...)` is unchanged.
+- A 429 from Schwab now fails with `RateLimited`. It used to be `Api`, or `Auth` when it came from a login or token refresh.
+- `Error` has the new case `RateLimited`, and `Pricing` has `TrailingStop`, `MarketOnClose` and `LimitOnClose`. A `match` that lists every case needs them.
+
+### Added
+
+- `Client.replace_order` replaces a working order. Like placing, it is sent once and never retried.
+- Order groups: one-cancels-other, triggers, and `NewOrder.bracket`.
+- Trailing stops, by dollars or percent.
+- Market and limit orders on close.
+- `RateLimited` carries Schwab's wait in seconds, if it gave one.
+- `probe` in the quotes example previews each kind of order.
+- The MIT license.
+
+### Tried for real
+
+Placing, replacing and cancelling have each worked with a real order for one share of stock. Options, trailing stops, closing orders and order groups have not been placed for real.
+
+## 0.1.0 (2026-12-31, not tagged)
+
+The first version: login and token refresh, accounts, quotes, streaming, and listing, previewing, placing and cancelling orders.
