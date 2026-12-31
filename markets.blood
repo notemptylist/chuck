@@ -1,0 +1,130 @@
+namespace chuck
+
+@derive(Copy, std.Eq, std.Show)
+pub enum Market { Equity, Option, Bond, Future, Forex }
+
+priv fn Market.wire_name(m: Market) -> str {
+    match m {
+        .Equity => "equity",
+        .Option => "option",
+        .Bond => "bond",
+        .Future => "future",
+        .Forex => "forex",
+    }
+}
+
+@derive(std.Eq, std.Show)
+pub enum SessionKind {
+    PreMarket,
+    Regular,
+    PostMarket,
+    /// any other name schwab uses, as it spells it.
+    Other(str),
+}
+
+priv fn SessionKind.from_wire(name: str) -> SessionKind {
+    match name {
+        "preMarket" => .PreMarket,
+        "regularMarket" => .Regular,
+        "postMarket" => .PostMarket,
+        _ => .Other(name.clone()),
+    }
+}
+
+/// a stretch of time when a market is open. it includes `start` and not `end`.
+@derive(std.Eq, std.Show)
+pub struct MarketSession {
+    pub kind: SessionKind,
+    pub start: std.time.Timestamp,
+    pub end: std.time.Timestamp,
+}
+
+/// one product's hours on one day.
+@derive(std.Eq, std.Show)
+pub struct MarketDay {
+    /// such as `EQUITY` or `OPTION`.
+    pub market: str,
+    /// such as `EQ`, or `EQO` and `IND` for options on stocks and on indexes. schwab uses other names
+    /// on closed days.
+    pub product: str,
+    /// `YYYY-MM-DD`.
+    pub date: str,
+    /// whether it trades at all that day. for a moment in it, use [[MarketDay.is_open_at]].
+    pub trades: bool,
+    /// empty when it does not trade.
+    pub sessions: Vec<MarketSession>,
+}
+
+/// whether a session of this kind is on at `t`. it only knows about its own day.
+pub fn MarketDay.is_open_at(d: MarketDay, t: std.time.Timestamp, kind: SessionKind) -> bool {
+    for s in d.sessions {
+        if s.kind == kind && s.start.ns <= t.ns && t.ns < s.end.ns { return true }
+    }
+    false
+}
+
+@derive(std.Json)
+priv struct WireSpan { start: str, end: str }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct WireDay {
+    date: str,
+    market_type: str,
+    product: Option<str>,
+    // required, so that silence is never taken for closed.
+    is_open: bool,
+    session_hours: Option<Map<str, Vec<WireSpan>>>,
+}
+
+/// the reply is keyed by market, then by product.
+priv fn parse_market_days(text: str) -> Vec<MarketDay> fails { std.json.Bad, std.Malformed } {
+    let out: Vec<MarketDay> = []
+    let markets = std.json.decode<Map<str, Map<str, WireDay>>>(text)?
+    for market in markets.keys_view() {
+        let products = markets.get_view(market) ?? continue
+        for code in products.keys_view() {
+            let day = products.get_view(code) ?? continue
+            let sessions: Vec<MarketSession> = []
+            if day.session_hours is .Some(hours) {
+                for name in hours.keys_view() {
+                    let spans = hours.get_view(name) ?? continue
+                    for s in spans {
+                        sessions.push(MarketSession {
+                            kind: SessionKind.from_wire(name),
+                            start: std.time.parse_rfc3339(s.start)?,
+                            end: std.time.parse_rfc3339(s.end)?,
+                        })
+                    }
+                }
+            }
+            out.push(MarketDay {
+                market: day.market_type.clone(),
+                product: day.product.clone() ?? code.clone(),
+                date: day.date.clone(),
+                trades: day.is_open,
+                sessions,
+            })
+        }
+    }
+    out
+}
+
+/// when markets are open on one day, with holidays and early closes. `.None` means today.
+///
+/// a market can have several products with different hours, each listed apart. they come in schwab's
+/// order, not the order of `markets`, so look at `market` and `product`. schwab documents days from
+/// today to a year ahead.
+pub fn Client.market_hours(mut c: Client, markets: [Market], day: Option<std.time.Date>) -> Vec<MarketDay>
+    needs { http.Client, std.sys.Clock, std.sys.Fs } fails { Error } {
+    if markets.len == 0 { return [] }
+    let names: Vec<str> = []
+    for m in markets { names.push(m.wire_name()) }
+    let path = "/marketdata/v1/markets?markets=${encoded(std.text.join(names, ","))}"
+    if day is .Some(d) { path.push("&date=${std.time.format_date(d)}") }
+    let text = c.get_raw(path)?
+    parse_market_days(text) catch {
+        std.Malformed { .. } => fail .BadReply("market hours: a session has a bad time"),
+        e => fail .BadReply("market hours: ${e.format()}"),
+    }
+}

@@ -1,0 +1,65 @@
+namespace chuck
+
+priv const OPEN_DAY: str = r#"{"equity":{"EQ":{"date":"2022-04-14","marketType":"EQUITY","exchange":"NULL","product":"EQ","productName":"equity","isOpen":true,"sessionHours":{"preMarket":[{"start":"2022-04-14T07:00:00-04:00","end":"2022-04-14T09:30:00-04:00"}],"regularMarket":[{"start":"2022-04-14T09:30:00-04:00","end":"2022-04-14T16:00:00-04:00"}],"postMarket":[{"start":"2022-04-14T16:00:00-04:00","end":"2022-04-14T20:00:00-04:00"}]}}},"option":{"EQO":{"date":"2022-04-14","marketType":"OPTION","product":"EQO","isOpen":true,"sessionHours":{"regularMarket":[{"start":"2022-04-14T09:30:00-04:00","end":"2022-04-14T16:00:00-04:00"}]}},"IND":{"date":"2022-04-14","marketType":"OPTION","product":"IND","isOpen":true,"sessionHours":{"regularMarket":[{"start":"2022-04-14T09:30:00-04:00","end":"2022-04-14T16:15:00-04:00"}]}}}}"#
+
+test "every product of every market is listed with its sessions" {
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Test, std.sys.MemFs } {
+        let c = signed_in()?
+        http.ClientStubCtrl.on_get("/marketdata/v1/markets", 200, OPEN_DAY)
+        let days = c.market_hours([.Equity, .Option], .Some(std.time.parse_date("2022-04-14")?))?
+        assert days.len() == 3
+        assert days[0].market == "EQUITY" && days[0].product == "EQ" && days[0].date == "2022-04-14" && days[0].trades
+        assert days[0].sessions.len() == 3 && days[0].sessions[0].kind == .PreMarket && days[0].sessions[2].kind == .PostMarket
+        assert days[0].sessions[1].start == std.time.parse_rfc3339("2022-04-14T13:30:00Z")?
+        assert days[2].product == "IND" && days[2].sessions[0].end == std.time.parse_rfc3339("2022-04-14T20:15:00Z")?
+        assert http.ClientStubCtrl.requests()[0].url.ends_with("/marketdata/v1/markets?markets=equity%2Coption&date=2022-04-14")
+    }
+}
+
+test "a session includes its start and not its end" {
+    let day = parse_market_days(OPEN_DAY)?[0].clone()
+    assert !day.is_open_at(std.time.parse_rfc3339("2022-04-14T09:29:59-04:00")?, .Regular)
+    assert day.is_open_at(std.time.parse_rfc3339("2022-04-14T09:30:00-04:00")?, .Regular)
+    assert day.is_open_at(std.time.parse_rfc3339("2022-04-14T15:59:59-04:00")?, .Regular)
+    assert !day.is_open_at(std.time.parse_rfc3339("2022-04-14T16:00:00-04:00")?, .Regular)
+    assert day.is_open_at(std.time.parse_rfc3339("2022-04-14T16:00:00-04:00")?, .PostMarket)
+}
+
+test "a trading day is not open in the middle of the night" {
+    let day = parse_market_days(OPEN_DAY)?[0].clone()
+    let night = std.time.parse_rfc3339("2022-04-14T03:00:00-04:00")?
+    assert day.trades
+    for kind in [SessionKind.PreMarket, .Regular, .PostMarket] { assert !day.is_open_at(night, kind) }
+}
+
+test "a closed day has no sessions" {
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Test, std.sys.MemFs } {
+        let c = signed_in()?
+        http.ClientStubCtrl.on_get("/marketdata/v1/markets", 200, r#"{"equity":{"equity":{"date":"2025-07-20","marketType":"EQUITY","product":"equity","isOpen":false}}}"#)
+        let days = c.market_hours([.Equity], .None)?
+        assert days.len() == 1 && !days[0].trades && days[0].sessions.is_empty()
+        assert !days[0].is_open_at(std.time.parse_rfc3339("2025-07-20T12:00:00-04:00")?, .Regular)
+        assert http.ClientStubCtrl.requests()[0].url.ends_with("/marketdata/v1/markets?markets=equity")
+    }
+}
+
+test "an unknown session name is kept" {
+    let days = parse_market_days(r#"{"future":{"X":{"date":"2025-07-21","marketType":"FUTURE","isOpen":true,"sessionHours":{"outcryMarket":[{"start":"2025-07-21T09:30:00-04:00","end":"2025-07-21T16:00:00-04:00"}]}}}}"#)?
+    assert days[0].sessions[0].kind == .Other("outcryMarket") && days[0].product == "X"
+}
+
+test "a reply that does not say whether the market trades is refused" {
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Test, std.sys.MemFs } {
+        let c = signed_in()?
+        http.ClientStubCtrl.on_get("/marketdata/v1/markets", 200, r#"{"equity":{"EQ":{"date":"2025-07-20","marketType":"EQUITY"}}}"#)
+        assert (try c.market_hours([.Equity], .None)) is .Err(.BadReply(_))
+    }
+}
+
+test "asking for no markets sends nothing" {
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Test, std.sys.MemFs } {
+        let c = signed_in()?
+        assert c.market_hours([], .None)?.is_empty()
+        assert http.ClientStubCtrl.request_count() == 0
+    }
+}
