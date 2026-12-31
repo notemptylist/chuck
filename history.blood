@@ -1,0 +1,49 @@
+namespace chuck
+
+/// how much time one candle covers. these are all the widths schwab offers.
+@derive(Copy, std.Eq, std.Show)
+pub enum Every { Minute, FiveMinutes, TenMinutes, FifteenMinutes, ThirtyMinutes, Day, Week, Month }
+
+/// which trading hours to include.
+@derive(Copy, std.Eq, std.Show)
+pub enum Hours { Normal, Extended }
+
+/// the width as schwab's query parameters. it accepts only some pairs of period and frequency.
+priv fn Every.query(e: Every) -> str {
+    match e {
+        .Minute => "periodType=day&frequencyType=minute&frequency=1",
+        .FiveMinutes => "periodType=day&frequencyType=minute&frequency=5",
+        .TenMinutes => "periodType=day&frequencyType=minute&frequency=10",
+        .FifteenMinutes => "periodType=day&frequencyType=minute&frequency=15",
+        .ThirtyMinutes => "periodType=day&frequencyType=minute&frequency=30",
+        .Day => "periodType=year&frequencyType=daily&frequency=1",
+        .Week => "periodType=year&frequencyType=weekly&frequency=1",
+        .Month => "periodType=year&frequencyType=monthly&frequency=1",
+    }
+}
+
+/// the prices traded during one stretch of time.
+@derive(Copy, std.Json, std.Eq, std.Show)
+pub struct Candle {
+    pub open: f64,
+    pub high: f64,
+    pub low: f64,
+    pub close: f64,
+    pub volume: i64,
+    /// unix milliseconds.
+    pub datetime: i64,
+}
+
+@derive(std.Json)
+priv struct CandleList { candles: Vec<Candle> = [] }
+
+/// past prices for one symbol between two times. `.Extended` adds trades outside normal hours.
+///
+/// schwab keeps minute candles for a limited time and does not say how long when asked by date.
+/// others have seen about 48 days for one minute, so check where the first candle starts.
+pub fn Client.candles(mut c: Client, symbol: str, every: Every, from: std.time.Timestamp, to: std.time.Timestamp, hours: Hours = .Normal) -> Vec<Candle>
+    needs { http.Client, std.sys.Clock, std.sys.Fs } fails { Error } {
+    let range = "startDate=${from.ns / 1_000_000}&endDate=${to.ns / 1_000_000}"
+    let path = "/marketdata/v1/pricehistory?symbol=${encoded(symbol)}&${every.query()}&$range&needExtendedHoursData=${hours == .Extended}"
+    get_json<CandleList>(mut c, path)?.candles
+}

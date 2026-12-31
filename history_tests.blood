@@ -1,0 +1,54 @@
+namespace chuck
+
+priv fn at_ms(ms: i64) -> std.time.Timestamp { std.time.Timestamp { ns: ms * 1_000_000 } }
+
+test "candles decode, and the dates are sent in milliseconds" {
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Test, std.sys.MemFs } {
+        let c = signed_in()?
+        http.ClientStubCtrl.on_get("/marketdata/v1/pricehistory", 200, r#"{"symbol":"AAPL","empty":false,"previousClose":174.56,"previousCloseDate":1639029600000,"candles":[{"open":175.01,"high":175.15,"low":175.01,"close":175.04,"volume":10719,"datetime":1639137600000},{"open":175.08,"high":175.09,"low":175.05,"close":175.05,"volume":500,"datetime":1639137660000}]}"#)
+        let got = c.candles("AAPL", .Minute, at_ms(1_639_137_600_000), at_ms(1_639_224_000_000))?
+        assert got.len() == 2
+        assert got[0] == Candle { open: 175.01, high: 175.15, low: 175.01, close: 175.04, volume: 10_719, datetime: 1_639_137_600_000 }
+        assert got[1].datetime == 1_639_137_660_000
+        assert http.ClientStubCtrl.requests()[0].url.ends_with("/marketdata/v1/pricehistory?symbol=AAPL&periodType=day&frequencyType=minute&frequency=1&startDate=1639137600000&endDate=1639224000000&needExtendedHoursData=false")
+    }
+}
+
+test "every width asks for a pair schwab allows" {
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Test, std.sys.MemFs } {
+        let c = signed_in()?
+        http.ClientStubCtrl.on_get("/marketdata/v1/pricehistory", 200, r#"{"symbol":"X","empty":true,"candles":[]}"#)
+        let cases: Vec<(Every, str)> = [
+            (.Minute, "&periodType=day&frequencyType=minute&frequency=1&"),
+            (.FiveMinutes, "&periodType=day&frequencyType=minute&frequency=5&"),
+            (.TenMinutes, "&periodType=day&frequencyType=minute&frequency=10&"),
+            (.FifteenMinutes, "&periodType=day&frequencyType=minute&frequency=15&"),
+            (.ThirtyMinutes, "&periodType=day&frequencyType=minute&frequency=30&"),
+            (.Day, "&periodType=year&frequencyType=daily&frequency=1&"),
+            (.Week, "&periodType=year&frequencyType=weekly&frequency=1&"),
+            (.Month, "&periodType=year&frequencyType=monthly&frequency=1&"),
+        ]
+        for i in 0..cases.len() {
+            assert c.candles("X", cases[i].0, at_ms(0), at_ms(1))?.is_empty()
+            assert http.ClientStubCtrl.requests()[i].url.contains(cases[i].1)
+        }
+    }
+}
+
+test "history escapes the symbol and can ask for extended hours" {
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Test, std.sys.MemFs } {
+        let c = signed_in()?
+        http.ClientStubCtrl.on_get("/marketdata/v1/pricehistory", 200, r#"{"candles":[]}"#)
+        let _ = c.candles("$$SPX", .Day, at_ms(0), at_ms(1), .Extended)?
+        let url = http.ClientStubCtrl.requests()[0].url.clone()
+        assert url.contains("?symbol=%24SPX&") && url.ends_with("&needExtendedHoursData=true")
+    }
+}
+
+test "a refused history request is an api error" {
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Test, std.sys.MemFs } {
+        let c = signed_in()?
+        http.ClientStubCtrl.on_get("/marketdata/v1/pricehistory", 400, "bad dates")
+        assert (try c.candles("X", .Day, at_ms(1), at_ms(0))) is .Err(.Api { status: 400, .. })
+    }
+}
