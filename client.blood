@@ -6,6 +6,8 @@ priv const API: str = "https://api.schwabapi.com"
 pub struct Client {
     priv config: Config,
     priv tokens: Tokens,
+    /// the last access token schwab refused, so that it is not used again.
+    priv rejected: Option<str> = .None,
 }
 
 /// finishes a login. `callback` is the whole url the browser landed on after the user approved.
@@ -49,24 +51,20 @@ priv fn lock_tokens(path: str) -> std.sys.Fs.Lock needs { std.sys.Clock, std.sys
     std.sys.Fs.lock_path_within(path, std.time.seconds(LOCK_WAIT_S)) catch { e => fail .Storage("$e") }
 }
 
-priv fn is_fresh(t: Tokens) -> bool needs { std.sys.Clock } { t.access_expires - now_s() > REFRESH_EARLY_S }
-
-/// makes sure the access token is good for the next request.
-priv fn refresh_if_due(mut c: Client) needs { http.Client, std.sys.Clock, std.sys.Fs } fails { Error } {
-    if !is_fresh(c.tokens) { refresh(mut c, .None)? }
+priv fn is_usable(c: Client) -> bool needs { std.sys.Clock } {
+    c.tokens.access_expires - now_s() > REFRESH_EARLY_S && c.rejected != .Some(c.tokens.access.clone())
 }
 
-/// gets a new access token, or picks up the one in the token file if it is fresh and is not
-/// `rejected`, the token schwab just refused.
+/// makes sure the access token is good for the next request.
 ///
 /// the lock covers the whole exchange, so processes sharing a token file refresh one at a time and
 /// the later ones pick up what the first one saved.
-priv fn refresh(mut c: Client, rejected: Option<str>)
-    needs { http.Client, std.sys.Clock, std.sys.Fs } fails { Error } {
+priv fn refresh_if_due(mut c: Client) needs { http.Client, std.sys.Clock, std.sys.Fs } fails { Error } {
+    if is_usable(c) { return }
     let lock = lock_tokens(c.config.token_file)?
     defer lock.release()
     if load_tokens(c.config.token_file)? is .Some(saved) { c.tokens = saved }
-    if is_fresh(c.tokens) && rejected != .Some(c.tokens.access.clone()) { return }
+    if is_usable(c) { return }
     let asked = now_s()
     if c.tokens.refresh_expires <= asked { fail .LoginRequired }
     let reply = request_tokens(c.config, "grant_type=refresh_token&refresh_token=${encoded(c.tokens.refresh)}")?
@@ -100,8 +98,8 @@ pub fn Client.get_raw(mut c: Client, path: str) -> str
     refresh_if_due(mut c)?
     let res = authorized_get(c, path)?
     if res.status == 401 {
-        let rejected = c.tokens.access.clone()
-        refresh(mut c, .Some(rejected))?
+        c.rejected = .Some(c.tokens.access.clone())
+        refresh_if_due(mut c)?
         res = authorized_get(c, path)?
     }
     if !res.is_ok() { fail refusal(res) }

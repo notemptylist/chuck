@@ -228,11 +228,53 @@ test "an order write with a rejected token is never sent again" {
         http.ClientStubCtrl.on_post(ORDERS, 401, "no")
         http.ClientStubCtrl.on_put("$ORDERS/7", 401, "no")
         http.ClientStubCtrl.on_delete("$ORDERS/7", 401, "no")
+        http.ClientStubCtrl.on_post("/v1/oauth/token", 200, r#"{"access_token":"a2","expires_in":1800}"#)
         let order = NewOrder.single(.Buy, 1, "INTC", .Market)
         assert (try c.place_order("H", order)) is .Err(.Api { status: 401, .. })
         assert (try c.replace_order("H", 7, order)) is .Err(.Api { status: 401, .. })
         assert (try c.cancel_order("H", 7)) is .Err(.Api { status: 401, .. })
-        assert http.ClientStubCtrl.request_count() == 3
+        let writes: Vec<str> = []
+        for r in http.ClientStubCtrl.requests() {
+            if !r.url.ends_with("/v1/oauth/token") { writes.push("${r.method} ${r.url}") }
+        }
+        // each went out once. the other two requests are refreshes, before the second and the third.
+        assert writes.len() == 3 && http.ClientStubCtrl.request_count() == 5
+        assert writes[0].ends_with("/orders") && writes[1].ends_with("/orders/7") && writes[2].ends_with("/orders/7")
+        assert writes[1] != writes[2]
+    }
+}
+
+test "after an order is rejected for its token, the next call refreshes first" {
+    provide { http.Client.Stub(.empty()), RejectToken("a1"), std.sys.Clock.Test, std.sys.MemFs } {
+        let c = signed_in()?
+        http.ClientStubCtrl.on_post("/rejected", 401, "expired")
+        http.ClientStubCtrl.on_post("/v1/oauth/token", 200, r#"{"access_token":"a2","expires_in":1800}"#)
+        http.ClientStubCtrl.on_post(ORDERS, 201, "")
+        let order = NewOrder.single(.Buy, 1, "INTC", .Market)
+        assert (try c.place_order("H", order)) is .Err(.Api { status: 401, .. })
+        // the refused order is not sent again, and nothing else is sent until the caller asks.
+        assert http.ClientStubCtrl.request_count() == 1
+        let _ = c.place_order("H", order)?
+        let _ = c.place_order("H", order)?
+        let sent = http.ClientStubCtrl.requests()
+        // one refresh, then one request for each order.
+        assert sent.len() == 4
+        assert sent[1].url.ends_with("/v1/oauth/token")
+        assert sent[2].headers.get("Authorization") == .Some("Bearer a2")
+        assert sent[3].headers.get("Authorization") == .Some("Bearer a2")
+    }
+}
+
+test "an order is not sent if the token cannot be refreshed" {
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Test, std.sys.MemFs } {
+        let c = signed_in()?
+        http.ClientStubCtrl.on_post(ORDERS, 401, "expired")
+        http.ClientStubCtrl.on_post("/v1/oauth/token", 400, "no")
+        let order = NewOrder.single(.Buy, 1, "INTC", .Market)
+        assert (try c.place_order("H", order)) is .Err(.Api { status: 401, .. })
+        assert (try c.place_order("H", order)) is .Err(.Auth { status: 400, .. })
+        let sent = http.ClientStubCtrl.requests()
+        assert sent.len() == 2 && sent[1].url.ends_with("/v1/oauth/token")
     }
 }
 
