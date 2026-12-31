@@ -322,6 +322,8 @@ priv fn send_once(mut c: Client, method: http.Method, path: str, body: Option<st
     }
     // a gateway can fail after the order was passed on.
     if res.status >= 500 { fail .OrderUncertain("schwab answered ${res.status}: ${body_text(res)}") }
+    // the next call refreshes the token. this one is still not sent again.
+    if res.status == 401 { c.rejected = .Some(c.tokens.access.clone()) }
     if !res.is_ok() { fail refusal(res) }
     res
 }
