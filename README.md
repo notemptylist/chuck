@@ -2,7 +2,7 @@
 
 An unofficial Blood client for the Charles Schwab Trader API. Not affiliated with Schwab.
 
-**Status:** early. It covers login, token refresh, accounts, quotes, streaming and basic orders. **Placing, replacing and cancelling have each worked with a real order for one share of stock. Options, trailing stops, closing orders and order groups have not been placed for real.** Blood's `http` package is pre-alpha and unaudited.
+**Status:** early. It covers login, token refresh, accounts, quotes, price history, streaming and basic orders. **Placing, replacing and cancelling have each worked with a real order for one share of stock. Options, trailing stops, closing orders and order groups have not been placed for real.** Blood's `http` package is pre-alpha and unaudited.
 
 ## Try it
 
@@ -13,6 +13,7 @@ export SCHWAB_APP_KEY=... SCHWAB_APP_SECRET=...
 blood run quotes_example.main -- login
 blood run quotes_example.main -- AAPL MSFT
 blood run quotes_example.main -- watch AAPL MSFT
+blood run quotes_example.main -- history AAPL
 blood run quotes_example.main -- orders
 blood run quotes_example.main -- preview buy 1 AAPL 10.00
 ```
@@ -22,6 +23,7 @@ blood run quotes_example.main -- preview buy 1 AAPL 10.00
 ```blood
 let client = chuck.Client.open(move config)?
 if client.quote("AAPL")? is .Some(q) { ... }
+let candles = client.candles("AAPL", .FiveMinutes, from, to)?    // or .Day, .Week, ...
 let accounts = client.accounts(.Positions)?
 let body = client.get_raw("/marketdata/v1/markets?markets=equity")?
 ```
