@@ -1,7 +1,7 @@
 /// an unofficial client for the charles schwab trader api.
 Package {
     name: "chuck"
-    version: "0.1.0"
+    version: "0.2.0"
     caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
     test_caps: [.Env]
     deps: [

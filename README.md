@@ -49,10 +49,25 @@ if id is .Some(n) { client.cancel_order(hash, n)? }
 
 `hash` comes from `client.account_ids()`.
 
-- Placing and cancelling send one request and never retry.
+A `NewOrder` is one order or a group. Previewing and placing work the same for both:
+
+```blood
+let bracket = chuck.NewOrder.bracket(
+    chuck.Ticket.single(.Buy, 5, "XYZ", .Limit(entry)),
+    chuck.Ticket.single(.Sell, 5, "XYZ", .Limit(target)),
+    chuck.Ticket.single(.Sell, 5, "XYZ", .TrailingStop { by: .Percent(two) }),
+)
+let one_or_other: chuck.NewOrder = .OneCancelsOther([order_a, order_b])
+let this_week: chuck.NewOrder = .Single(chuck.Ticket { legs, pricing, lasts: .EndOfWeek })
+```
+
+- Placing and cancelling send one request and never retry. A group is one request.
 - **`OrderUncertain` means the order may have gone through.** Look at `client.orders(...)` before sending anything again.
 - `place_order` returns no id when schwab gives none, as for some orders that fill at once.
-- Stocks, options and multi-leg spreads work. Replacing orders, trailing stops and conditional orders (OCO, trigger) are not written yet.
+- Stocks, options, multi-leg spreads, trailing stops, closing orders, one-cancels-other, triggers and brackets are written. Replacing orders and trailing stop-limits are not.
+- **Schwab's guide has no example of closing orders, percent or tick trails, or the `ImmediateOrCancel`, `EndOfWeek` and `EndOfMonth` durations.** Preview them first. `probe AAPL LOW HIGH` in the example previews each kind.
+
+**Coming from 0.1.0:** `NewOrder { legs, pricing, ... }` is now `.Single(chuck.Ticket { legs, pricing, ... })`. `NewOrder.single(...)` is unchanged. `Pricing` and `Lasts` have new cases, so a `match` on them needs updating.
 
 ## Setup
 
