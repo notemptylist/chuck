@@ -148,8 +148,10 @@ test "placing sends one authorized post and returns the id" {
         let headers = http.ClientHeaders.new()
         headers.set("Location", "https://api.schwabapi.com/trader/v1/accounts/H/orders/1002003004005")?
         http.ClientStubCtrl.add_route(http.StubRoute.ok(.Post, .Exact { path: ORDERS }, 201, move headers, []))
-        assert c.place_order("H", NewOrder.single(.Buy, 1, "INTC", .Limit(dec("10.00")?)))? == .Some(1_002_003_004_005)
+        let order = NewOrder.single(.Buy, 1, "INTC", .Limit(dec("10.00")?))
+        assert c.place_order("H", order)? == .Some(1_002_003_004_005)
         let sent = http.ClientStubCtrl.requests()
+        assert sent_body(sent[0]) == order_json(order)
         assert sent.len() == 1 && sent[0].headers.get("Authorization") == .Some("Bearer a1")
     }
 }
@@ -254,4 +256,46 @@ test "a preview of a bracket has the value of its entry" {
 
 test "a preview without a verdict is not taken for a yes" {
     assert (try parse_preview(r#"{"orderId":0}"#)) is .Err(_)
+}
+
+test "replacing sends one put to the old order and returns the new id" {
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Test, std.sys.MemFs } {
+        let c = signed_in()?
+        let headers = http.ClientHeaders.new()
+        headers.set("Location", "https://api.schwabapi.com/trader/v1/accounts/H/orders/8")?
+        http.ClientStubCtrl.add_route(http.StubRoute.ok(.Put, .Exact { path: "$ORDERS/7" }, 201, move headers, []))
+        let order = NewOrder.single(.Buy, 1, "INTC", .Limit(dec("9.50")?))
+        assert c.replace_order("H", 7, order)? == .Some(8)
+        let sent = http.ClientStubCtrl.requests()
+        assert sent.len() == 1 && sent[0].method == .Put && sent[0].url.ends_with("/accounts/H/orders/7")
+        assert sent_body(sent[0]) == order_json(order)
+    }
+}
+
+test "a replacement that gets lost is uncertain and is never sent again" {
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Test, std.sys.MemFs } {
+        let c = signed_in()?
+        let order = NewOrder.single(.Buy, 1, "INTC", .Limit(dec("9.50")?))
+        http.ClientStubCtrl.on_error(.Put, .Any, .Timeout { phase: .Header })
+        assert (try c.replace_order("H", 7, order)) is .Err(.OrderUncertain(_))
+        assert http.ClientStubCtrl.request_count() == 1
+        for status in [500u16, 502, 503, 504] {
+            http.ClientStubCtrl.clear_routes()
+            http.ClientStubCtrl.clear_requests()
+            http.ClientStubCtrl.on_put("$ORDERS/7", status, "oops")
+            assert (try c.replace_order("H", 7, order)) is .Err(.OrderUncertain(_))
+            assert http.ClientStubCtrl.request_count() == 1
+        }
+    }
+}
+
+test "a bad or refused replacement is a plain error" {
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Test, std.sys.MemFs } {
+        let c = signed_in()?
+        assert (try c.replace_order("H", 7, NewOrder.single(.Buy, 0, "INTC", .Market))) is .Err(.BadOrder(_))
+        assert http.ClientStubCtrl.request_count() == 0
+        http.ClientStubCtrl.on_put("$ORDERS/7", 400, "already filled")
+        assert (try c.replace_order("H", 7, NewOrder.single(.Buy, 1, "INTC", .Market))) ==
+            .Err(.Api { status: 400, body: "already filled" })
+    }
 }

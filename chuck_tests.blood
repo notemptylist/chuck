@@ -18,7 +18,7 @@ priv fn signed_in() -> Client
 
 priv fn sent_body(r: http.ClientRequest) -> str {
     match r.body {
-        .Text { data } => data.clone(),
+        .Text { data } | .Json { data } => data.clone(),
         _ => "",
     }
 }

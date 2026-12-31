@@ -414,6 +414,22 @@ pub fn Client.place_order(mut c: Client, hash: str, order: NewOrder) -> Option<u
     order_id_from(location)
 }
 
+/// **replaces a working order with a new one.** returns the new order's id, or `None` if schwab gave
+/// none. the old id is then done with.
+///
+/// `order` is the whole new order, not just what changes. the old one may fill first, and then
+/// there is nothing left to replace.
+///
+/// the request is sent once and never retried. on `OrderUncertain` either order may be the live one,
+/// so look at [[Client.orders]] before doing anything else.
+pub fn Client.replace_order(mut c: Client, hash: str, id: u64, order: NewOrder) -> Option<u64>
+    needs { http.Client, std.sys.Clock, std.sys.Fs } fails { Error } {
+    order.validate()?
+    let res = send_once(mut c, .Put, "/trader/v1/accounts/${encoded(hash)}/orders/$id", .Some(order_json(order)))?
+    let .Some(location) = res.header("Location") else { return .None }
+    order_id_from(location)
+}
+
 /// the order's address ends in its id.
 priv fn order_id_from(location: str) -> Option<u64> {
     let parts = location.split("/")

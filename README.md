@@ -2,7 +2,7 @@
 
 An unofficial Blood client for the Charles Schwab Trader API. Not affiliated with Schwab.
 
-**Status:** early. It covers login, token refresh, accounts, quotes, streaming and basic orders. **Placing and cancelling have only been tested against a stub, never with a real order.** Blood's `http` package is pre-alpha and unaudited.
+**Status:** early. It covers login, token refresh, accounts, quotes, streaming and basic orders. **One real stock order has been placed and cancelled with it. Replacing, options and order groups have not been tried for real.** Blood's `http` package is pre-alpha and unaudited.
 
 ## Try it
 
@@ -44,7 +44,10 @@ loop {
 let order = chuck.NewOrder.single(.Buy, 1, "AAPL", .Limit(decimal.Decimal.parse_exact("10.00")?))
 let check = client.preview_order(hash, order)?    // places nothing
 let id = client.place_order(hash, order)?         // real money
-if id is .Some(n) { client.cancel_order(hash, n)? }
+if id is .Some(n) {
+    let new_id = client.replace_order(hash, n, better)?   // real money too
+    if new_id is .Some(m) { client.cancel_order(hash, m)? }
+}
 ```
 
 `hash` comes from `client.account_ids()`.
@@ -61,10 +64,11 @@ let one_or_other: chuck.NewOrder = .OneCancelsOther([order_a, order_b])
 let until_canceled: chuck.NewOrder = .Single(chuck.Ticket { legs, pricing, lasts: .UntilCanceled })
 ```
 
-- Placing and cancelling send one request and never retry. A group is one request.
+- Placing, replacing and cancelling send one request and never retry. A group is one request.
+- Replacing takes the whole new order and gives it a new id.
 - **`OrderUncertain` means the order may have gone through.** Look at `client.orders(...)` before sending anything again.
 - `place_order` returns no id when schwab gives none, as for some orders that fill at once.
-- Stocks, options, multi-leg spreads, trailing stops, closing orders, one-cancels-other, triggers and brackets are written. Replacing orders and trailing stop-limits are not.
+- Stocks, options, multi-leg spreads, trailing stops, closing orders, one-cancels-other, triggers and brackets are written. Trailing stop-limits are not.
 - Schwab accepted previews of trailing stops, closing orders, one-cancels-other and brackets. None has been placed for real. `probe AAPL LOW HIGH` in the example previews each kind.
 - The preview of a one-cancels-other has no `order_value` or `commission`.
 
