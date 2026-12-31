@@ -52,15 +52,21 @@ priv fn lock_tokens(path: str) -> std.sys.Fs.Lock needs { std.sys.Clock, std.sys
 priv fn is_fresh(t: Tokens) -> bool needs { std.sys.Clock } { t.access_expires - now_s() > REFRESH_EARLY_S }
 
 /// makes sure the access token is good for the next request.
+priv fn refresh_if_due(mut c: Client) needs { http.Client, std.sys.Clock, std.sys.Fs } fails { Error } {
+    if !is_fresh(c.tokens) { refresh(mut c, .None)? }
+}
+
+/// gets a new access token, or picks up the one in the token file if it is fresh and is not
+/// `rejected`, the token schwab just refused.
 ///
 /// the lock covers the whole exchange, so processes sharing a token file refresh one at a time and
 /// the later ones pick up what the first one saved.
-priv fn refresh_if_due(mut c: Client) needs { http.Client, std.sys.Clock, std.sys.Fs } fails { Error } {
-    if is_fresh(c.tokens) { return }
+priv fn refresh(mut c: Client, rejected: Option<str>)
+    needs { http.Client, std.sys.Clock, std.sys.Fs } fails { Error } {
     let lock = lock_tokens(c.config.token_file)?
     defer lock.release()
     if load_tokens(c.config.token_file)? is .Some(saved) { c.tokens = saved }
-    if is_fresh(c.tokens) { return }
+    if is_fresh(c.tokens) && rejected != .Some(c.tokens.access.clone()) { return }
     let asked = now_s()
     if c.tokens.refresh_expires <= asked { fail .LoginRequired }
     let reply = request_tokens(c.config, "grant_type=refresh_token&refresh_token=${encoded(c.tokens.refresh)}")?
@@ -86,18 +92,30 @@ priv fn rate_limited(res: http.ClientResponse) -> Error {
 }
 
 /// sends an authorized GET and returns the body. retries dropped connections, 429 and 5xx.
+/// if schwab rejects the access token (401), refreshes it and tries once more.
 ///
 /// `path` starts with `/` and is already url-encoded. use it for endpoints chuck does not wrap yet.
 pub fn Client.get_raw(mut c: Client, path: str) -> str
     needs { http.Client, std.sys.Clock, std.sys.Fs } fails { Error } {
     refresh_if_due(mut c)?
+    let res = authorized_get(c, path)?
+    if res.status == 401 {
+        let rejected = c.tokens.access.clone()
+        refresh(mut c, .Some(rejected))?
+        res = authorized_get(c, path)?
+    }
+    if !res.is_ok() { fail refusal(res) }
+    res.text() catch { _ => fail .BadReply("$path: not utf-8") }
+}
+
+/// one GET with the current access token, and its retries.
+priv fn authorized_get(c: Client, path: str) -> http.ClientResponse
+    needs { http.Client, std.sys.Clock } fails { Error } {
     let req = http.ClientRequest.get("$API$path").with_bearer(c.tokens.access) catch {
         _ => fail .BadReply("schwab issued an unusable access token"),
     }
     let retry = http.RetryConfig.backoff(http.BackoffOptions { attempts: 4, base_ms: 500 })
-    let res = http.execute_with_retry(req, move retry) catch { e => fail .Network(e.describe()) }
-    if !res.is_ok() { fail refusal(res) }
-    res.text() catch { _ => fail .BadReply("$path: not utf-8") }
+    http.execute_with_retry(req, move retry) catch { e => fail .Network(e.describe()) }
 }
 
 priv fn get_json<T: std.Json>(mut c: Client, path: str) -> T

@@ -222,6 +222,20 @@ test "a rate limited order write is sent once and is not uncertain" {
     }
 }
 
+test "an order write with a rejected token is never sent again" {
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Test, std.sys.MemFs } {
+        let c = signed_in()?
+        http.ClientStubCtrl.on_post(ORDERS, 401, "no")
+        http.ClientStubCtrl.on_put("$ORDERS/7", 401, "no")
+        http.ClientStubCtrl.on_delete("$ORDERS/7", 401, "no")
+        let order = NewOrder.single(.Buy, 1, "INTC", .Market)
+        assert (try c.place_order("H", order)) is .Err(.Api { status: 401, .. })
+        assert (try c.replace_order("H", 7, order)) is .Err(.Api { status: 401, .. })
+        assert (try c.cancel_order("H", 7)) is .Err(.Api { status: 401, .. })
+        assert http.ClientStubCtrl.request_count() == 3
+    }
+}
+
 test "cancelling sends one delete, uncertain if it gets lost" {
     provide { http.Client.Stub(.empty()), std.sys.Clock.Test, std.sys.MemFs } {
         let c = signed_in()?
