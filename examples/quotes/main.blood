@@ -10,8 +10,7 @@
 ///
 /// `preview` asks schwab to check a limit order without placing it.
 ///
-/// `probe` does the same for one share with each kind of order that schwab's guide shows no example
-/// of. give it a price below the market and one above.
+/// `probe` does the same for one share with trailing stops, closing orders and groups. give it a price below the market and one above.
 ///
 /// set SCHWAB_CALLBACK_URL if the app is not registered with https://127.0.0.1.
 namespace quotes_example
@@ -106,7 +105,7 @@ priv fn show_preview(p: chuck.Preview) needs { std.sys.Stdio } fails { std.sys.I
     if p.rejects.is_empty() { std.sys.Stdio.write_out("would be accepted\n")? }
 }
 
-/// previews one share with every kind of order that is not yet known to work.
+/// previews one share with each of the less common kinds of order.
 priv fn probe(mut client: chuck.Client, args: [str])
     needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { Usage, chuck.Error, std.sys.IoError } {
     if args.len != 3 { fail Usage { message: "usage: probe SYMBOL LOW HIGH" } }
@@ -118,12 +117,8 @@ priv fn probe(mut client: chuck.Client, args: [str])
     let cases: Vec<(str, chuck.NewOrder)> = [
         ("trailing stop, dollars", chuck.NewOrder.single(.Buy, 1, symbol, .TrailingStop { by: .Dollars(one) })),
         ("trailing stop, percent", chuck.NewOrder.single(.Buy, 1, symbol, .TrailingStop { by: .Percent(one) })),
-        ("trailing stop, ticks", chuck.NewOrder.single(.Buy, 1, symbol, .TrailingStop { by: .Ticks(10) })),
         ("market on close", chuck.NewOrder.single(.Buy, 1, symbol, .MarketOnClose)),
         ("limit on close", chuck.NewOrder.single(.Buy, 1, symbol, .LimitOnClose(low))),
-        ("immediate or cancel", .Single(chuck.Ticket { lasts: .ImmediateOrCancel, ..buy.clone() })),
-        ("end of week", .Single(chuck.Ticket { lasts: .EndOfWeek, ..buy.clone() })),
-        ("end of month", .Single(chuck.Ticket { lasts: .EndOfMonth, ..buy.clone() })),
         ("one cancels other", .OneCancelsOther([
             .Single(buy.clone()),
             chuck.NewOrder.single(.Buy, 1, symbol, .Stop(high)),
@@ -141,6 +136,10 @@ priv fn probe(mut client: chuck.Client, args: [str])
             // schwab turning one kind down should not hide the others.
             chuck.Error.Api { status, body } => {
                 std.sys.Stdio.write_out("schwab answered $status: $body\n")?
+                continue
+            },
+            chuck.Error.BadReply(why) => {
+                std.sys.Stdio.write_out("unexpected reply: $why\n")?
                 continue
             },
             e => fail e,

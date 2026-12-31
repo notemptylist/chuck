@@ -91,26 +91,15 @@ test "a trailing stop sends its offset and no price" {
     )
     let percent = order_json(NewOrder.single(.Sell, 1, "XYZ", .TrailingStop { by: .Percent(dec("2.5")?), from: .Last }))
     assert percent.contains(r#""stopPriceLinkBasis":"LAST","stopPriceLinkType":"PERCENT","stopPriceOffset":"2.5""#)
-    let ticks = order_json(NewOrder.single(.Sell, 1, "XYZ", .TrailingStop { by: .Ticks(3), from: .Mark }))
-    assert ticks.contains(r#""stopPriceLinkBasis":"MARK","stopPriceLinkType":"TICK","stopPriceOffset":"3""#)
 }
 
-test "orders at the close, and how long orders last" {
+test "orders at the close" {
     let market = NewOrder.single(.Buy, 1, "XYZ", .MarketOnClose)
     market.validate()?
     assert order_json(market) == stock_json("MARKET_ON_CLOSE", "DAY", "SINGLE", "", "BUY", 1)
     let limit = NewOrder.single(.Buy, 1, "XYZ", .LimitOnClose(dec("9.50")?))
     limit.validate()?
     assert order_json(limit) == stock_json("LIMIT_ON_CLOSE", "DAY", "SINGLE", r#""price":"9.50","#, "BUY", 1)
-    let lengths: Vec<(Lasts, str)> = [
-        (.ImmediateOrCancel, "IMMEDIATE_OR_CANCEL"),
-        (.EndOfWeek, "END_OF_WEEK"),
-        (.EndOfMonth, "END_OF_MONTH"),
-    ]
-    for l in lengths {
-        let o: NewOrder = .Single(Ticket { lasts: l.0, ..Ticket.single(.Buy, 1, "XYZ", .Market) })
-        assert order_json(o) == stock_json("MARKET", l.1, "SINGLE", "", "BUY", 1)
-    }
 }
 
 test "nonsense orders are refused before anything is sent" {
@@ -144,7 +133,6 @@ test "nonsense orders are refused before anything is sent" {
             NewOrder.single(.Sell, 1, "AMD", .TrailingStop { by: .Dollars(dec("0")?) }),
             NewOrder.single(.Sell, 1, "AMD", .TrailingStop { by: .Percent(dec("-1")?) }),
             NewOrder.single(.Sell, 1, "AMD", .TrailingStop { by: .Percent(dec("100")?) }),
-            NewOrder.single(.Sell, 1, "AMD", .TrailingStop { by: .Ticks(0) }),
             NewOrder.single(.Buy, 1, "AMD", .LimitOnClose(dec("0")?)),
             .Single(Ticket { session: .Evening, ..Ticket.single(.Buy, 1, "AMD", .MarketOnClose) }),
             .Single(Ticket { lasts: .UntilCanceled, ..Ticket.single(.Buy, 1, "AMD", .LimitOnClose(dec("1")?)) }),

@@ -68,7 +68,7 @@ pub enum Offset {
     Dollars(decimal.Decimal),
     /// `2.5` is two and a half percent.
     Percent(decimal.Decimal),
-    Ticks(u64),
+    // schwab's third kind, `TICK`, is left out: previewing 10 ticks on a stock trailed it by 10 dollars.
 }
 
 /// the price a trailing stop follows.
@@ -78,8 +78,10 @@ pub enum Basis { Bid, Ask, Last, Mark }
 @derive(Copy, std.Eq, std.Show)
 pub enum Session { Normal, Morning, Evening, Seamless }
 
+/// how long the order stays open. schwab's guide lists more, but it refuses `IMMEDIATE_OR_CANCEL`,
+/// `END_OF_WEEK` and `END_OF_MONTH`.
 @derive(Copy, std.Eq, std.Show)
-pub enum Lasts { Day, UntilCanceled, FillOrKill, ImmediateOrCancel, EndOfWeek, EndOfMonth }
+pub enum Lasts { Day, UntilCanceled, FillOrKill }
 
 /// a single order: what to trade, at what price, when and for how long.
 @derive(std.Eq, std.Show)
@@ -123,7 +125,6 @@ priv fn Offset.validate(o: Offset) fails { Error } {
     let ok = match o {
         .Dollars(d) => d.is_positive(),
         .Percent(p) => p.is_positive() && p < decimal.Decimal.from_i64(100),
-        .Ticks(n) => n > 0,
     }
     if !ok { fail .BadOrder("a trailing stop needs a distance above zero, and below 100 percent") }
 }
@@ -245,9 +246,6 @@ priv fn Ticket.wire(t: Ticket, strategy: str) -> WireOrder {
         .Day => "DAY",
         .UntilCanceled => "GOOD_TILL_CANCEL",
         .FillOrKill => "FILL_OR_KILL",
-        .ImmediateOrCancel => "IMMEDIATE_OR_CANCEL",
-        .EndOfWeek => "END_OF_WEEK",
-        .EndOfMonth => "END_OF_MONTH",
     })
     for leg in t.legs {
         out.order_leg_collection.push(WireLeg {
@@ -272,7 +270,6 @@ priv fn WireOrder.trail(mut w: WireOrder, by: Offset, from: Basis) {
     let (kind, distance): (str, decimal.Decimal) = match by {
         .Dollars(d) => ("VALUE", d),
         .Percent(p) => ("PERCENT", p),
-        .Ticks(n) => ("TICK", decimal.Decimal.from_u64(n)),
     }
     w.stop_price_link_type = .Some(kind)
     w.stop_price_offset = .Some(distance)
