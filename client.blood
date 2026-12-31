@@ -75,6 +75,16 @@ priv fn body_text(res: http.ClientResponse) -> str {
     std.text.from_utf8_slice(res.bytes()) catch { std.Malformed { .. } => "(body is not text)" }
 }
 
+/// the error for a failed response to an api call.
+priv fn refusal(res: http.ClientResponse) -> Error {
+    if res.status == 429 { return rate_limited(res) }
+    .Api { status: res.status, body: body_text(res) }
+}
+
+priv fn rate_limited(res: http.ClientResponse) -> Error {
+    .RateLimited { retry_after_s: res.retry_after_secs(), body: body_text(res) }
+}
+
 /// sends an authorized GET and returns the body. retries dropped connections, 429 and 5xx.
 ///
 /// `path` starts with `/` and is already url-encoded. use it for endpoints chuck does not wrap yet.
@@ -86,7 +96,7 @@ pub fn Client.get_raw(mut c: Client, path: str) -> str
     }
     let retry = http.RetryConfig.backoff(http.BackoffOptions { attempts: 4, base_ms: 500 })
     let res = http.execute_with_retry(req, move retry) catch { e => fail .Network(e.describe()) }
-    if !res.is_ok() { fail .Api { status: res.status, body: body_text(res) } }
+    if !res.is_ok() { fail refusal(res) }
     res.text() catch { _ => fail .BadReply("$path: not utf-8") }
 }
 

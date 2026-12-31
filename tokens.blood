@@ -66,6 +66,7 @@ priv fn request_tokens(c: Config, form: str) -> TokenReply needs { http.Client }
         _ => fail .Config("app_key or app_secret cannot be sent in a header"),
     }
     let res = http.Client.execute(req) catch { e => fail .Network(e.describe()) }
+    if res.status == 429 { fail rate_limited(res) }
     if !res.is_ok() { fail .Auth { status: res.status, body: body_text(res) } }
     // the body holds tokens, so the decode error is dropped rather than passed on.
     res.json<TokenReply>() catch { _ => fail .BadReply("unreadable token response") }

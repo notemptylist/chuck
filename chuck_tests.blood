@@ -149,6 +149,40 @@ test "reads are retried on 503 but not on 400" {
     }
 }
 
+/// a 429 that names a wait, or not.
+priv fn slow_down(method: http.Method, path: str, wait: Option<str>)
+    needs { http.ClientStubCtrl } fails { http.InvalidHeader } {
+    let headers = http.ClientHeaders.new()
+    if wait is .Some(w) { headers.set("Retry-After", w)? }
+    http.ClientStubCtrl.add_route(http.StubRoute.ok(method, .Exact { path: path.clone() }, 429, move headers, std.bytes.of_str("slow down")))
+}
+
+test "a read that stays rate limited says how long to wait" {
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Test, std.sys.MemFs } {
+        let c = signed_in()?
+        slow_down(.Get, "/told", .Some("7"))?
+        slow_down(.Get, "/untold", .None)?
+        slow_down(.Get, "/odd", .Some("soon"))?
+        let began = std.sys.Clock.now()
+        assert (try c.get_raw("/told")) == .Err(.RateLimited { retry_after_s: .Some(7), body: "slow down" })
+        // still retried before giving up, waiting as long as schwab asked each time.
+        assert http.ClientStubCtrl.request_count() == 4
+        assert std.sys.Clock.now() - began == 21_000_000_000
+        assert (try c.get_raw("/untold")) == .Err(.RateLimited { retry_after_s: .None, body: "slow down" })
+        assert (try c.get_raw("/odd")) == .Err(.RateLimited { retry_after_s: .None, body: "slow down" })
+    }
+}
+
+test "a rate limited token refresh is not a refused login" {
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Test, std.sys.MemFs } {
+        let c = signed_in()?
+        slow_down(.Post, "/v1/oauth/token", .Some("30"))?
+        std.sys.Clock.Test.advance(std.time.seconds(1800))
+        assert (try c.get_raw("/x")) == .Err(.RateLimited { retry_after_s: .Some(30), body: "slow down" })
+        assert http.ClientStubCtrl.request_count() == 1
+    }
+}
+
 test "a corrupt token file is an error, not a silent logout" {
     provide { http.Client.Stub(.empty()), std.sys.Clock.Test, std.sys.MemFs } {
         std.sys.write_text("/tokens.json", "{")?

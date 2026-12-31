@@ -207,6 +207,21 @@ test "a refused order reports why" {
     }
 }
 
+test "a rate limited order write is sent once and is not uncertain" {
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Test, std.sys.MemFs } {
+        let c = signed_in()?
+        slow_down(.Post, ORDERS, .Some("5"))?
+        slow_down(.Put, "$ORDERS/7", .Some("5"))?
+        slow_down(.Delete, "$ORDERS/7", .Some("5"))?
+        let order = NewOrder.single(.Buy, 1, "INTC", .Market)
+        let limited: Error = .RateLimited { retry_after_s: .Some(5), body: "slow down" }
+        assert (try c.place_order("H", order)) == .Err(limited.clone())
+        assert (try c.replace_order("H", 7, order)) == .Err(limited.clone())
+        assert (try c.cancel_order("H", 7)) is .Err(.RateLimited { retry_after_s: .Some(5), .. })
+        assert http.ClientStubCtrl.request_count() == 3
+    }
+}
+
 test "cancelling sends one delete, uncertain if it gets lost" {
     provide { http.Client.Stub(.empty()), std.sys.Clock.Test, std.sys.MemFs } {
         let c = signed_in()?
