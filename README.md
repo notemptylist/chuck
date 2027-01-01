@@ -16,6 +16,8 @@ blood run quotes_example.main -- watch AAPL MSFT
 blood run quotes_example.main -- history AAPL
 blood run quotes_example.main -- hours
 blood run quotes_example.main -- orders
+blood run quotes_example.main -- open
+blood run quotes_example.main -- fills 365
 blood run quotes_example.main -- find buy 1 AAPL
 blood run quotes_example.main -- preview buy 1 AAPL 10.00
 ```
@@ -60,6 +62,18 @@ if id is .Some(n) {
 ```
 
 `hash` comes from `client.account_ids()`.
+
+Afterwards, see what traded and what is still open:
+
+```blood
+let o = client.order(hash, id)?
+for f in o.fills() { ... }        // symbol, side, quantity, exact price and time
+let paid = o.average_price()      // None if the fills do not account for everything
+let all = client.all_orders(from, to)?            // every account, up to 60 days back
+let open = all.filter { o => o.is_open() }        // a status chuck does not know counts as open
+```
+
+Prices are before fees, which Schwab does not list with orders.
 
 A `NewOrder` is one order or a group. Previewing and placing work the same for both:
 

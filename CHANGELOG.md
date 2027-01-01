@@ -2,6 +2,15 @@
 
 Until 1.0, a new middle number (0.1 to 0.2) may break callers, and **Breaking** says how. A new last number does not.
 
+## Unreleased
+
+### Added
+
+- `Order.fills` lists what traded, with exact prices, and `Order.average_price` averages them. It gives `None` rather than a guess when the fills do not account for the whole filled quantity. Tried against a year of real option trades with one leg each, not with stock trades or spreads.
+- `Order.is_open` says whether an order, or one inside it, may still trade.
+- `Client.all_orders` lists the orders of every account, and `Order.account_number` says whose each one is.
+- `open` and `fills` in the quotes example.
+
 ## 0.4.1 (2026-12-31)
 
 ### Added

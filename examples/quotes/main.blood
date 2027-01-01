@@ -8,6 +8,8 @@
 ///     blood run quotes_example.main -- history AAPL 5m
 ///     blood run quotes_example.main -- hours 2027-01-01
 ///     blood run quotes_example.main -- orders
+///     blood run quotes_example.main -- open
+///     blood run quotes_example.main -- fills 365
 ///     blood run quotes_example.main -- find buy 1 AAPL
 ///     blood run quotes_example.main -- preview buy 1 AAPL 10.00
 ///     blood run quotes_example.main -- probe AAPL 200.00 300.00
@@ -15,6 +17,10 @@
 /// `history` covers the last 30 days. the widths are 1m, 5m, 10m, 15m, 30m, day, week and month.
 ///
 /// `hours` shows when stocks and options trade, today unless you give a date.
+///
+/// `open` lists the orders of every account that may still trade, entered in the last 59 days.
+///
+/// `fills` shows what traded and at what price, in the first account, over the last 30 days or as many as you say.
 ///
 /// `find` lists the last seven days' orders for the same symbol, side and quantity. it only reads.
 ///
@@ -153,6 +159,59 @@ priv fn list_orders(mut client: chuck.Client)
     std.sys.Stdio.eprintln("${orders.len()} orders in the last 30 days")
 }
 
+priv fn days_before(t: std.time.Timestamp, days: i64) -> std.time.Timestamp {
+    std.time.Timestamp { ns: t.ns - days * 86_400 * 1_000_000_000 }
+}
+
+/// prints an order and the orders inside it, leaving out the ones that are over.
+priv fn show_open(o: chuck.Order) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if !o.is_open() { return }
+    let id = if o.order_id is .Some(n) { "$n" } else { "-" }
+    for leg in o.legs {
+        std.sys.Stdio.write_out("$id  ${o.status ?? "?"}  ${leg.instruction} ${leg.quantity} ${leg.instrument.symbol}  ${o.order_type ?? "?"}\n")?
+    }
+    for child in o.children { show_open(child)? }
+}
+
+/// prints the orders of every account that may still trade.
+priv fn open_orders(mut client: chuck.Client)
+    needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { chuck.Error, std.sys.IoError } {
+    let now = std.sys.Clock.wall()
+    // schwab goes back 60 days at most, so stay clear of the edge.
+    let all = client.all_orders(days_before(now, 59), now)?
+    let open = all.filter { o => o.is_open() }
+    for o in open { show_open(o)? }
+    std.sys.Stdio.eprintln("${open.len()} open of ${all.len()} orders in the last 59 days")
+}
+
+/// prints the fills of an order and of the orders inside it, and returns how many there were.
+priv fn show_fills(o: chuck.Order) -> u64 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let fills = o.fills()
+    for f in fills {
+        std.sys.Stdio.write_out("${f.time ?? "?"}  ${f.instruction ?? "?"} ${f.quantity} ${f.symbol ?? "?"} at ${f.price}\n")?
+    }
+    if o.average_price() is .Some(p) { std.sys.Stdio.write_out("  average $p\n")? }
+    if o.filled_quantity is .Some(q) && !q.is_zero() && !o.legs.is_empty() && fills.is_empty() {
+        std.sys.Stdio.write_out("  $q filled, but schwab lists no fills\n")?
+    }
+    let count = fills.len()
+    for child in o.children { count += show_fills(child)? }
+    count
+}
+
+priv fn fills(mut client: chuck.Client, args: [str])
+    needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { Usage, chuck.Error, std.sys.IoError } {
+    if args.len > 1 { fail Usage { message: "usage: fills [DAYS]" } }
+    let days: u64 = 30
+    if args.len == 1 { days = std.num.parse_u64(args[0]) catch { _ => fail Usage { message: "bad number of days: ${args[0]}" } } }
+    if days == 0 || days > 365 { fail Usage { message: "say 1 to 365 days" } }
+    let now = std.sys.Clock.wall()
+    let orders = client.orders(first_account(mut client)?, days_before(now, days.to_i64()), now)?
+    let count: u64 = 0
+    for o in orders { count += show_fills(o)? }
+    std.sys.Stdio.eprintln("$count fills in ${orders.len()} orders in the last $days days")
+}
+
 priv fn parse_side(word: str) -> chuck.Side fails { Usage } {
     match word {
         "buy" => .Buy,
@@ -245,7 +304,7 @@ priv fn probe(mut client: chuck.Client, args: [str])
 priv fn run(args: [str])
     needs { http.Client, http.HostLookup, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots, tls.Tls }
     fails { Usage, chuck.Error, std.sys.IoError, std.Malformed } {
-    if args.len == 0 { fail Usage { message: "usage: login | SYMBOL... | watch SYMBOL... | history SYMBOL [WIDTH] | hours [DATE] | orders | find buy|sell COUNT SYMBOL | preview buy|sell COUNT SYMBOL PRICE | probe SYMBOL LOW HIGH" } }
+    if args.len == 0 { fail Usage { message: "usage: login | SYMBOL... | watch SYMBOL... | history SYMBOL [WIDTH] | hours [DATE] | orders | open | fills [DAYS] | find buy|sell COUNT SYMBOL | preview buy|sell COUNT SYMBOL PRICE | probe SYMBOL LOW HIGH" } }
     let config = load_config()?
     if args[0] == "login" {
         std.sys.Stdio.eprintln("open this page and approve the app:\n\n${chuck.authorize_url(config)}\n")
@@ -259,6 +318,8 @@ priv fn run(args: [str])
     if args[0] == "history" { return history(mut client, args[1..args.len])? }
     if args[0] == "hours" { return hours(mut client, args[1..args.len])? }
     if args[0] == "orders" { return list_orders(mut client)? }
+    if args[0] == "open" { return open_orders(mut client)? }
+    if args[0] == "fills" { return fills(mut client, args[1..args.len])? }
     if args[0] == "find" { return find(mut client, args[1..args.len])? }
     if args[0] == "preview" { return preview(mut client, args[1..args.len])? }
     if args[0] == "probe" { return probe(mut client, args[1..args.len])? }

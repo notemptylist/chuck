@@ -466,11 +466,50 @@ pub struct Order {
     pub entered_time: Option<str>,
     pub close_time: Option<str>,
     pub cancelable: Option<bool>,
+    /// the plain number, as in [[AccountId]], and not the hash that calls take.
+    pub account_number: Option<u64> = .None,
     @std.Json(rename: "orderLegCollection")
     pub legs: Vec<OrderLeg> = [],
     /// orders that depend on this one.
     @std.Json(rename: "childOrderStrategies")
     pub children: Vec<Order> = [],
+    @std.Json(rename: "orderActivityCollection")
+    /// what happened to it, as schwab lists it. [[Order.fills]] is easier to read.
+    pub activities: Vec<Activity> = [],
+}
+
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(rename_all: "camelCase")
+pub struct Activity {
+    /// `EXECUTION` or `ORDER_ACTION`.
+    pub activity_type: Option<str>,
+    /// `FILL` for a trade. schwab lists cancellations as executions too, at a price of zero.
+    pub execution_type: Option<str>,
+    pub execution_legs: Vec<Execution> = [],
+}
+
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(rename_all: "camelCase")
+pub struct Execution {
+    /// the `leg_id` of the [[OrderLeg]] that traded.
+    pub leg_id: Option<u64>,
+    pub price: Option<decimal.Decimal>,
+    pub quantity: Option<decimal.Decimal>,
+    pub time: Option<str>,
+}
+
+/// a part of an order that traded.
+@derive(std.Eq, std.Show)
+pub struct Fill {
+    /// `None` if schwab does not say which leg traded.
+    pub symbol: Option<str>,
+    /// such as `BUY`. `None` if schwab does not say which leg traded.
+    pub instruction: Option<str>,
+    /// shares, or contracts for an option.
+    pub quantity: decimal.Decimal,
+    /// for one share, before fees.
+    pub price: decimal.Decimal,
+    pub time: Option<str>,
 }
 
 @derive(std.Json, std.Eq, std.Show)
@@ -479,6 +518,71 @@ pub struct OrderLeg {
     pub instruction: str,
     pub quantity: decimal.Decimal,
     pub instrument: Instrument,
+    pub leg_id: Option<u64> = .None,
+}
+
+/// what traded so far, part by part. orders inside a group have their own fills: look in `children`.
+///
+/// a part that schwab lists without a price or a quantity is left out, so if it matters, compare the
+/// total with `filled_quantity`.
+pub fn Order.fills(o: Order) -> Vec<Fill> {
+    let out: Vec<Fill> = []
+    for a in o.activities {
+        if a.activity_type != .Some("EXECUTION") || a.execution_type != .Some("FILL") { continue }
+        for x in a.execution_legs {
+            let .Some(price) = x.price else { continue }
+            let .Some(quantity) = x.quantity else { continue }
+            let fill = Fill { symbol: .None, instruction: .None, quantity, price, time: x.time.clone() }
+            for leg in o.legs {
+                if o.legs.len() == 1 || (x.leg_id is .Some(_) && leg.leg_id == x.leg_id) {
+                    fill.symbol = .Some(leg.instrument.symbol.clone())
+                    fill.instruction = .Some(leg.instruction.clone())
+                    break
+                }
+            }
+            out.push(fill)
+        }
+    }
+    out
+}
+
+/// the average price of what traded so far, before fees, rounded to six places.
+///
+/// `None` if nothing traded, if the order has several legs, or if the fills do not add up to
+/// `filled_quantity`.
+pub fn Order.average_price(o: Order) -> Option<decimal.Decimal> {
+    if o.legs.len() != 1 { return .None }
+    let .Some(filled) = o.filled_quantity else { return .None }
+    let fills = o.fills()
+    if fills.is_empty() || filled.is_zero() { return .None }
+    try {
+        let quantity = decimal.Decimal.zero()
+        let cost = decimal.Decimal.zero()
+        for f in fills {
+            quantity = quantity.checked_add(f.quantity)?
+            cost = cost.checked_add(f.price.checked_mul(f.quantity)?)?
+        }
+        if quantity != filled { return .None }
+        .Some(cost.checked_div(quantity)?.round_dp(6)?.normalize())
+    } catch {
+        std.Overflow { .. } | std.DivByZero { .. } => .None,
+    }
+}
+
+/// whether the order, or one inside it, may still trade.
+///
+/// only `FILLED`, `CANCELED`, `REJECTED`, `REPLACED` and `EXPIRED` count as over. a status chuck does
+/// not know, or none at all, counts as open, so that a live order is not overlooked.
+pub fn Order.is_open(o: Order) -> bool {
+    for child in o.children { if child.is_open() { return true } }
+    match o.status {
+        .Some(s) => match s {
+            "FILLED" | "CANCELED" | "REJECTED" | "REPLACED" | "EXPIRED" => false,
+            _ => true,
+        },
+        // a pair may have no status of its own, and then its orders decide.
+        .None => o.children.is_empty(),
+    }
 }
 
 /// schwab wants milliseconds and a `Z`.
@@ -488,11 +592,24 @@ priv fn schwab_time(t: std.time.Timestamp) -> str {
     "${s[0..s.len() - 6]}Z"
 }
 
-/// orders entered between two times, at most a year apart.
+priv fn entered_between(from: std.time.Timestamp, to: std.time.Timestamp) -> str {
+    "fromEnteredTime=${encoded(schwab_time(from))}&toEnteredTime=${encoded(schwab_time(to))}"
+}
+
+/// one account's orders entered between two times, at most a year apart.
+///
+/// schwab lists at most 3000 and does not say when it leaves some out, so ask for shorter times if
+/// you have that many.
 pub fn Client.orders(mut c: Client, hash: str, from: std.time.Timestamp, to: std.time.Timestamp) -> Vec<Order>
     needs { http.Client, std.sys.Clock, std.sys.Fs } fails { Error } {
-    let range = "fromEnteredTime=${encoded(schwab_time(from))}&toEnteredTime=${encoded(schwab_time(to))}"
-    get_json<Vec<Order>>(mut c, "/trader/v1/accounts/${encoded(hash)}/orders?$range")?
+    get_json<Vec<Order>>(mut c, "/trader/v1/accounts/${encoded(hash)}/orders?${entered_between(from, to)}")?
+}
+
+/// every account's orders entered between two times. schwab goes back 60 days at most, and the limit
+/// of [[Client.orders]] applies too. `account_number` says whose each one is.
+pub fn Client.all_orders(mut c: Client, from: std.time.Timestamp, to: std.time.Timestamp) -> Vec<Order>
+    needs { http.Client, std.sys.Clock, std.sys.Fs } fails { Error } {
+    get_json<Vec<Order>>(mut c, "/trader/v1/orders?${entered_between(from, to)}")?
 }
 
 /// one order.

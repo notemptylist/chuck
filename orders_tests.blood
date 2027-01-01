@@ -453,3 +453,72 @@ test "one order is asked for by its id" {
         assert (try c.order("H", 8)) == .Err(.Api { status: 404, body: "no such order" })
     }
 }
+
+priv fn read_order(text: str) -> Order fails { std.json.Bad } { std.json.decode<Order>(text)? }
+
+// the fills below are made up, in the shape schwab sends.
+
+test "fills carry the symbol, side, exact price and time" {
+    let o = read_order(r#"{"status":"FILLED","filledQuantity":3.0,"orderLegCollection":[{"legId":1,"instrument":{"assetType":"EQUITY","symbol":"F"},"instruction":"BUY","quantity":3.0}],"orderActivityCollection":[{"activityType":"EXECUTION","executionType":"FILL","quantity":2.0,"executionLegs":[{"legId":1,"price":10.01,"quantity":2.0,"time":"2026-12-31T15:00:00+0000"}]},{"activityType":"ORDER_ACTION"},{"activityType":"EXECUTION","executionType":"FILL","executionLegs":[{"legId":1,"price":10.02,"quantity":1.0}]}]}"#)?
+    let f = o.fills()
+    assert f.len() == 2
+    assert f[0] == Fill { symbol: .Some("F"), instruction: .Some("BUY"), quantity: dec("2")?, price: dec("10.01")?, time: .Some("2026-12-31T15:00:00+0000") }
+    assert f[1].price == dec("10.02")? && f[1].time is .None
+    // 30.04 / 3.
+    assert o.average_price() == .Some(dec("10.013333")?)
+}
+
+test "each fill of a spread names its own leg, and there is no average" {
+    let o = read_order(r#"{"filledQuantity":1,"orderLegCollection":[{"legId":1,"instrument":{"assetType":"OPTION","symbol":"A"},"instruction":"BUY_TO_OPEN","quantity":1},{"legId":2,"instrument":{"assetType":"OPTION","symbol":"B"},"instruction":"SELL_TO_OPEN","quantity":1}],"orderActivityCollection":[{"activityType":"EXECUTION","executionType":"FILL","executionLegs":[{"legId":2,"price":1.5,"quantity":1},{"legId":1,"price":2.5,"quantity":1},{"legId":9,"price":3.5,"quantity":1},{"price":4.5,"quantity":1}]}]}"#)?
+    let f = o.fills()
+    assert f.len() == 4
+    assert f[0].symbol == .Some("B") && f[0].instruction == .Some("SELL_TO_OPEN") && f[1].symbol == .Some("A")
+    assert f[2].symbol is .None && f[3].symbol is .None && f[3].instruction is .None
+    assert o.average_price() is .None
+}
+
+/// a one-leg order for two shares, with these executions.
+priv fn two_shares(filled: str, executions: str) -> Order fails { std.json.Bad } {
+    read_order("{$filled\"orderLegCollection\":[{\"legId\":1,\"instrument\":{\"assetType\":\"EQUITY\",\"symbol\":\"F\"},\"instruction\":\"BUY\",\"quantity\":2}],\"orderActivityCollection\":[{\"activityType\":\"EXECUTION\",\"executionType\":\"FILL\",\"executionLegs\":[$executions]}]}")?
+}
+
+test "there is no average price unless the fills account for everything" {
+    let one = r#"{"legId":1,"price":10,"quantity":1}"#
+    assert two_shares(r#""filledQuantity":1,"#, one)?.average_price() == .Some(dec("10")?)
+    assert two_shares(r#""filledQuantity":2,"#, one)?.average_price() is .None
+    assert two_shares("", one)?.average_price() is .None
+    assert two_shares(r#""filledQuantity":0,"#, "")?.average_price() is .None
+    // a part without a price is not counted as free.
+    let o = two_shares(r#""filledQuantity":2,"#, "$one,{\"legId\":1,\"quantity\":1}")?
+    assert o.fills().len() == 1 && o.average_price() is .None
+}
+
+test "an order is open unless schwab says it is over" {
+    for s in ["FILLED", "CANCELED", "REJECTED", "REPLACED", "EXPIRED"] {
+        assert !read_order("{\"status\":\"$s\"}")?.is_open()
+    }
+    for s in ["WORKING", "QUEUED", "PENDING_CANCEL", "AWAITING_PARENT_ORDER", "UNKNOWN", "SOMETHING_NEW"] {
+        assert read_order("{\"status\":\"$s\"}")?.is_open()
+    }
+    assert read_order("{}")?.is_open()
+    // a bracket whose entry filled, with its exits still working.
+    assert read_order(r#"{"status":"FILLED","childOrderStrategies":[{"childOrderStrategies":[{"status":"WORKING"},{"status":"WORKING"}]}]}"#)?.is_open()
+    assert !read_order(r#"{"childOrderStrategies":[{"status":"FILLED"},{"status":"CANCELED"}]}"#)?.is_open()
+}
+
+test "orders of every account come in one request and name their account" {
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Test, std.sys.MemFs } {
+        let c = signed_in()?
+        http.ClientStubCtrl.on_get("/trader/v1/orders", 200, r#"[{"orderId":7,"accountNumber":123},{"orderId":8}]"#)
+        let all = c.all_orders(std.time.Timestamp { ns: 0 }, std.time.Timestamp { ns: 1_765_081_984_668_000_000 })?
+        assert all[0].account_number == .Some(123) && all[1].account_number is .None
+        let sent = http.ClientStubCtrl.requests()
+        assert sent.len() == 1 && sent[0].url.ends_with(
+            "/trader/v1/orders?fromEnteredTime=1970-01-01T00%3A00%3A00.000Z&toEnteredTime=2025-12-07T04%3A33%3A04.668Z")
+    }
+}
+
+test "a cancellation listed as an execution is not a fill" {
+    let o = read_order(r#"{"status":"CANCELED","filledQuantity":1,"orderLegCollection":[{"legId":1,"instrument":{"assetType":"EQUITY","symbol":"F"},"instruction":"BUY","quantity":2}],"orderActivityCollection":[{"activityType":"EXECUTION","executionType":"CANCELED","executionLegs":[{"legId":1,"price":0.0,"quantity":1.0}]},{"activityType":"EXECUTION","executionType":"FILL","executionLegs":[{"legId":1,"price":10.5,"quantity":1.0}]}]}"#)?
+    assert o.fills().len() == 1 && o.average_price() == .Some(dec("10.5")?)
+}
