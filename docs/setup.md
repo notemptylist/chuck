@@ -7,7 +7,7 @@ From nothing to your first quote. Most of the time goes into waiting for Schwab 
 You need:
 
 - A Schwab brokerage account.
-- [Blood](https://github.com/anomalyco/blood/releases) 0.0.29, and Clang 16 or newer, which Blood builds with.
+- [Blood](https://github.com/anomalyco/blood/releases) 0.0.30, and the Clang it builds with: 16 or newer, or 18 or newer on ARM (17 or newer for Apple Clang).
 
 Two warnings:
 
@@ -75,7 +75,7 @@ Package {
     name: "app"
     version: "0.1.0"
     entry: "app.main"
-    toolchain: "0.0.29"
+    toolchain: "0.0.30"
     deps: [
         Dep { name: "chuck", source: .Git { url: "https://github.com/notemptylist/chuck.git", tag: "v0.4.1" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "http", source: .Git { url: "https://github.com/anomalyco/blood.git", rev: "942f98872737b49d7d35b4d5e4c5cbd0efe996b6", path: "pkg/http" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
