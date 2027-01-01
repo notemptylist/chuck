@@ -48,6 +48,10 @@ pub struct Instrument {
     pub asset_type: str,
     pub symbol: str,
     pub description: Option<str>,
+    /// given by [[Client.find_instruments]], and not with positions or orders.
+    pub exchange: Option<str> = .None,
+    /// options have none, and neither do many funds.
+    pub cusip: Option<str> = .None,
 }
 
 @derive(std.Json)

@@ -1,0 +1,69 @@
+namespace chuck
+
+// recorded from schwab on 2027-01-01.
+priv const APPLE: str = r#"{"instruments":[{"cusip":"037833100","symbol":"AAPL","description":"APPLE INC","exchange":"NASDAQ","assetType":"EQUITY"}]}"#
+priv const OPTION: str = r#"{"instruments":[{"symbol":"AAPL  270115C00340000","description":"AAPL 01/15/2027 340.00 C","exchange":"OPRA","assetType":"OPTION"}]}"#
+priv const UNKNOWN_CUSIP: str = r#"{"errors":[{"id":"625b3945-2d11-481e-9d21-15bce7cf7287","status":"404","title":"Not Found"}]}"#
+
+priv const APPLE_INSTRUMENT: Instrument = Instrument { asset_type: "EQUITY", symbol: "AAPL", description: .Some("APPLE INC"), exchange: .Some("NASDAQ"), cusip: .Some("037833100") }
+
+test "instruments decode, with or without a cusip" {
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Test, std.sys.MemFs } {
+        let c = signed_in()?
+        http.ClientStubCtrl.on_get("/marketdata/v1/instruments", 200, APPLE)
+        assert c.find_instruments("AAPL,MSFT")? == [APPLE_INSTRUMENT.clone()]
+        assert http.ClientStubCtrl.requests()[0].url.ends_with("/marketdata/v1/instruments?symbol=AAPL%2CMSFT&projection=symbol-search")
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_get("/marketdata/v1/instruments", 200, OPTION)
+        let found = c.find_instruments("AAPL  270115C00340000")?
+        assert found.len() == 1 && found[0].cusip is .None && found[0].asset_type == "OPTION"
+    }
+}
+
+test "each way to search has its own name" {
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Test, std.sys.MemFs } {
+        let c = signed_in()?
+        http.ClientStubCtrl.on_get("/marketdata/v1/instruments", 200, "{}")
+        let cases: Vec<(SearchBy, str)> = [
+            (.Symbol, "symbol-search"),
+            (.SymbolPattern, "symbol-regex"),
+            (.Description, "desc-search"),
+            (.DescriptionPattern, "desc-regex"),
+        ]
+        for i in 0..cases.len() {
+            let x = cases[i].clone()
+            assert c.find_instruments("B K.*", x.0)?.is_empty()
+            assert http.ClientStubCtrl.requests()[i].url.ends_with("?symbol=B%20K.%2A&projection=${x.1}")
+        }
+    }
+}
+
+test "nothing found is an empty list, and an odd reply is an error" {
+    assert parse_instruments("{}")?.is_empty()
+    assert parse_instruments(r#"{"instruments":[]}"#)?.is_empty()
+    assert (try parse_instruments(r#"{"something":1}"#)) is .Err(_)
+    assert (try parse_instruments("[]")) is .Err(_)
+}
+
+test "searching for nothing sends nothing" {
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Test, std.sys.MemFs } {
+        let c = signed_in()?
+        assert c.find_instruments("")?.is_empty()
+        assert http.ClientStubCtrl.requests().is_empty()
+    }
+}
+
+test "a cusip finds its instrument, or none" {
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Test, std.sys.MemFs } {
+        let c = signed_in()?
+        http.ClientStubCtrl.on_get("/marketdata/v1/instruments/037833100", 200, APPLE)
+        http.ClientStubCtrl.on_get("/marketdata/v1/instruments/000000000", 400, UNKNOWN_CUSIP)
+        http.ClientStubCtrl.on_get("/marketdata/v1/instruments/1", 400, r#"{"errors":[{"status":"400","title":"Bad Request"}]}"#)
+        http.ClientStubCtrl.on_get("/marketdata/v1/instruments/2", 400, "no json")
+        assert c.instrument_by_cusip("037833100")? == .Some(APPLE_INSTRUMENT.clone())
+        assert c.instrument_by_cusip("000000000")? is .None
+        // any other refusal is not taken for "not found".
+        assert (try c.instrument_by_cusip("1")) is .Err(.Api { status: 400, .. })
+        assert (try c.instrument_by_cusip("2")) is .Err(.Api { status: 400, .. })
+    }
+}

@@ -2,7 +2,7 @@
 
 An unofficial Blood client for the Charles Schwab Trader API. Not affiliated with Schwab.
 
-**Status:** early. It covers login, token refresh, accounts, quotes, price history, market hours, option chains, transactions, streaming and basic orders. **Placing, replacing and cancelling have each worked with a real order for one share of stock. Options, trailing stops, closing orders and order groups have not been placed for real.** Blood's `http` package is pre-alpha and unaudited.
+**Status:** early. It covers login, token refresh, accounts, quotes, price history, market hours, instrument search, option chains, transactions, streaming and basic orders. **Placing, replacing and cancelling have each worked with a real order for one share of stock. Options, trailing stops, closing orders and order groups have not been placed for real.** Blood's `http` package is pre-alpha and unaudited.
 
 ## Try it
 
@@ -15,6 +15,7 @@ blood run quotes_example.main -- AAPL MSFT
 blood run quotes_example.main -- watch AAPL MSFT
 blood run quotes_example.main -- history AAPL
 blood run quotes_example.main -- hours
+blood run quotes_example.main -- instruments AAPL,MSFT
 blood run quotes_example.main -- expirations AAPL
 blood run quotes_example.main -- chain AAPL 2027-01-15
 blood run quotes_example.main -- orders
@@ -33,6 +34,9 @@ if client.quote("AAPL")? is .Some(q) { ... }
 let candles = client.candles("AAPL", .FiveMinutes, from, to)?    // or .Day, .Week, ...
 let days = client.market_hours([.Equity], .None)?    // today. each has is_open_at(time, .Regular)
 let accounts = client.accounts(.Positions)?
+let found = client.find_instruments("AAPL,MSFT")?    // unknown symbols are left out
+let named = client.find_instruments(".*APPLE.*", .DescriptionPattern)?
+let apple = client.instrument_by_cusip("037833100")?    // None if schwab does not know it
 let body = client.get_raw("/marketdata/v1/markets?markets=equity")?
 ```
 
@@ -143,5 +147,6 @@ let until_canceled: chuck.NewOrder = .Single(chuck.Ticket { legs, pricing, lasts
 - A dead connection can take 35 seconds to notice. `since` is when Schwab was last heard from.
 - Schwab allows one stream per user at a time, and a new one ends the one before. When that happens, `Stream.next` fails with `StreamInUse` from then on and does not reconnect. Calling `Stream.connect` again cuts the other program off.
 - A subscription Schwab refuses is dropped, and `Stream.next` fails once to say so. You can go on calling it.
+- Searching instruments by `.Description` finds only descriptions that start with your text, and nothing if it has a space. Use `.DescriptionPattern` for the rest, in capitals. A broad search can return thousands.
 - Cash accounts have no `buying_power` or `equity`; use `cash_available_for_trading`.
 - Quotes and balances are `f64`. Order prices are exact decimals.

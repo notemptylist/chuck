@@ -1,0 +1,72 @@
+namespace chuck
+
+/// what [[Client.find_instruments]] compares the text with.
+@derive(Copy, std.Eq, std.Show)
+pub enum SearchBy {
+    /// the whole symbol, in any case. separate several with commas.
+    Symbol,
+    /// a regular expression for the whole symbol, such as `AAP.*`.
+    SymbolPattern,
+    /// the first word of the description or its beginning, in any case. schwab finds nothing for text with
+    /// a space in it, so use a pattern for that.
+    Description,
+    /// a regular expression for the whole description, such as `.*APPLE.*`. capitals matter, and most
+    /// descriptions are all capitals.
+    DescriptionPattern,
+}
+
+priv fn SearchBy.wire_name(s: SearchBy) -> str {
+    match s {
+        .Symbol => "symbol-search",
+        .SymbolPattern => "symbol-regex",
+        .Description => "desc-search",
+        .DescriptionPattern => "desc-regex",
+    }
+}
+
+/// schwab answers `{}` when it finds nothing. any other reply without a list is an error.
+priv fn parse_instruments(text: str) -> Vec<Instrument> fails { std.json.Bad } {
+    let doc = std.json.Cursor.new(text)
+    if doc.opt_field("instruments")? is .Some(list) { return list.decode<Vec<Instrument>>()? }
+    let rest = doc
+    if rest.next_field()? is .Some(_) { let _ = doc.field("instruments")? }
+    []
+}
+
+/// stocks, funds, indexes and options that match. those schwab does not know are left out.
+///
+/// a pattern or a common word can match thousands, mostly options and bank notes.
+pub fn Client.find_instruments(mut c: Client, text: str, by: SearchBy = .Symbol) -> Vec<Instrument>
+    needs { http.Client, std.sys.Clock, std.sys.Fs } fails { Error } {
+    if text.is_empty() { return [] }
+    let reply = c.get_raw("/marketdata/v1/instruments?symbol=${encoded(text)}&projection=${by.wire_name()}")?
+    parse_instruments(reply) catch { e => fail .BadReply("instruments: ${e.format()}") }
+}
+
+@derive(std.Json)
+priv struct ApiErrors { errors: Vec<ApiError> }
+
+@derive(std.Json)
+priv struct ApiError { status: Option<str> }
+
+/// schwab answers 400 for an unknown cusip, and only the body says 404.
+priv fn says_not_found(body: str) -> bool {
+    let reply = std.json.decode<ApiErrors>(body) catch { std.json.Bad { .. } => return false }
+    for e in reply.errors { if e.status == .Some("404") { return true } }
+    false
+}
+
+/// the instrument with this cusip, or `None` if schwab does not know it.
+pub fn Client.instrument_by_cusip(mut c: Client, cusip: str) -> Option<Instrument>
+    needs { http.Client, std.sys.Clock, std.sys.Fs } fails { Error } {
+    let reply = c.get_raw("/marketdata/v1/instruments/${encoded(cusip)}") catch {
+        Error.Api { status, body } => {
+            if status == 404 || says_not_found(body) { return .None }
+            fail .Api { status, body }
+        },
+        e => fail e,
+    }
+    let found = parse_instruments(reply) catch { e => fail .BadReply("instruments: ${e.format()}") }
+    if found.is_empty() { return .None }
+    .Some(found[0].clone())
+}
