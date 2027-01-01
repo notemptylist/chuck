@@ -2,6 +2,14 @@
 
 Until 1.0, a new middle number (0.1 to 0.2) may break callers, and **Breaking** says how. A new last number does not.
 
+## Unreleased
+
+### Added
+
+- `Client.transactions` lists what changed an account: trades, dividends, transfers and so on, with exact amounts. `Client.transaction` gets one by its id. Listing was tried against a year of one real account, where all trades were options with one leg.
+- `Transaction.fees` adds up what a trade cost in fees. It gives `None` rather than a guess when the parts do not add up to the net amount.
+- `transactions` in the quotes example.
+
 ## 0.5.0 (2027-01-01)
 
 ### Breaking
