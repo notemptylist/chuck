@@ -17,8 +17,18 @@ pub enum Error {
     RateLimited { retry_after_s: Option<u64>, body: str },
     /// schwab answered an api call with any other error status.
     Api { status: u16, body: str },
-    /// the streaming server refused a login or a subscription.
-    Stream { code: i64, message: str },
+    /// another program started streaming for the same user. schwab allows one and keeps the newest, so
+    /// this stream is over and does not reconnect. [[Stream.connect]] would cut the other program off.
+    StreamInUse(str),
+    /// schwab stopped the stream, usually for having no subscriptions or for reading too slowly. the
+    /// next [[Stream.next]] reconnects.
+    StreamStopped(str),
+    /// a subscription asked for more symbols than schwab allows. it is dropped, and the rest go on.
+    SymbolLimit { service: str, message: str },
+    /// the streaming server refused something else. a refused subscription is dropped.
+    ///
+    /// `service` is schwab's name, such as `LEVELONE_EQUITIES`, or `ADMIN` for a login.
+    Stream { service: str, code: i64, message: str },
     /// the order is malformed. nothing was sent.
     BadOrder(str),
     /// no clear answer came back, so the order may or may not have gone through. never just send it

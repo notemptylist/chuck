@@ -174,16 +174,50 @@ priv fn subscription_text(info: StreamerInfo, id: u64, command: str, sub: Subscr
 /// what one message from the server held. heartbeats leave everything empty.
 priv struct Incoming {
     updates: Vec<Update>,
-    /// the first refusal, as schwab's code and text.
-    refused: Option<(i64, str)>,
+    refusals: Vec<Refusal>,
     logged_in: bool,
+}
+
+/// schwab saying no, in reply to a request or unasked.
+@derive(std.Eq, std.Show)
+priv struct Refusal {
+    service: str,
+    command: str,
+    /// the request it answers, if it answers one.
+    request_id: Option<u64>,
+    code: i64,
+    message: str,
+}
+
+priv const IN_USE: i64 = 12
+priv const SYMBOL_LIMIT: i64 = 19
+priv const STOPPED: i64 = 30
+
+priv fn refusal_error(r: Refusal) -> Error {
+    if r.code == IN_USE { return .StreamInUse(r.message.clone()) }
+    if r.code == STOPPED { return .StreamStopped(r.message.clone()) }
+    if r.code == SYMBOL_LIMIT { return .SymbolLimit { service: r.service.clone(), message: r.message.clone() } }
+    .Stream { service: r.service.clone(), code: r.code, message: r.message.clone() }
+}
+
+/// whether `r` refuses this very subscription. a late refusal must not drop a newer one.
+priv fn refuses(r: Refusal, sub: Subscription) -> bool {
+    if r.command != "SUBS" || r.service != sub.service.wire_name() { return false }
+    if r.request_id is .Some(id) { id == sub.sent_as } else { true }
+}
+
+/// schwab writes ids as text, though chuck sends numbers.
+priv fn request_id(r: std.json.Cursor) -> Option<u64> {
+    let text = r.opt_str("requestid") catch { std.json.Bad { .. } => .None }
+    if text is .Some(t) { return try std.num.parse_u64(t) }
+    r.opt_u64("requestid") catch { std.json.Bad { .. } => .None }
 }
 
 /// 0 is success. 26 to 29 are success for SUBS, UNSUBS, ADD and VIEW.
 priv fn is_success(code: i64) -> bool { code == 0 || (code >= 26 && code <= 29) }
 
 priv fn parse_message(text: str) -> Incoming fails { std.json.Bad } {
-    let out = Incoming { updates: [], refused: .None, logged_in: false }
+    let out = Incoming { updates: [], refusals: [], logged_in: false }
     let doc = std.json.Cursor.new(text)
     if doc.opt_field("response")? is .Some(found) {
         let list = found
@@ -191,10 +225,32 @@ priv fn parse_message(text: str) -> Incoming fails { std.json.Bad } {
             let content = r.field("content")?
             let code = content.field("code")?.as_i64()?
             if !is_success(code) {
-                if out.refused is .None { out.refused = .Some((code, content.str_or("msg", "")?)) }
+                out.refusals.push(Refusal {
+                    service: r.str_or("service", "")?,
+                    command: r.str_or("command", "")?,
+                    request_id: request_id(r),
+                    code,
+                    message: content.str_or("msg", "")?,
+                })
             } else if r.str_or("command", "")? == "LOGIN" {
                 out.logged_in = true
             }
+        }
+    }
+    // besides heartbeats, this is where schwab may say that it is ending the stream.
+    if doc.opt_field("notify")? is .Some(found) {
+        let list = found
+        while list.next_elem()? is .Some(n) {
+            let .Some(content) = n.opt_field("content")? else { continue }
+            let code = content.i64_or("code", 0)?
+            if is_success(code) { continue }
+            out.refusals.push(Refusal {
+                service: n.str_or("service", "")?,
+                command: "",
+                request_id: .None,
+                code,
+                message: content.str_or("msg", "")?,
+            })
         }
     }
     if doc.opt_field("data")? is .Some(found) {

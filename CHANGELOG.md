@@ -2,6 +2,23 @@
 
 Until 1.0, a new middle number (0.1 to 0.2) may break callers, and **Breaking** says how. A new last number does not.
 
+## Unreleased
+
+### Breaking
+
+- `Stream.next` now returns `StreamEvent` instead of `Update`. Write `.Some(.Update(u))` where you had `.Some(u)`, and decide what to do about `Down` and `Back`.
+- `Error` has the new cases `StreamInUse`, `StreamStopped` and `SymbolLimit`, and `Error.Stream` has a `service`. A `match` that lists every case needs them. Codes 12, 30 and 19 used to be `Stream`.
+
+### Added
+
+- `StreamEvent.Down` and `StreamEvent.Back` say when a stream loses its connection and when it is back, with the times between which updates may be missing. Reconnecting used to be silent.
+
+### Fixed
+
+- A stream that another program takes over no longer reconnects, so two programs do not keep cutting each other off. It fails with `StreamInUse`.
+- Schwab's notices that it is ending a stream are no longer ignored.
+- A subscription Schwab refuses is no longer sent again after each reconnect.
+
 ## 0.3.0 (2026-12-31)
 
 Nothing here breaks callers of 0.2.1.

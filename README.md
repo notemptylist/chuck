@@ -37,8 +37,12 @@ let stream = chuck.Stream.connect(mut client)?
 defer stream.close()
 stream.subscribe(.Equities, ["AAPL"], chuck.EQUITY_FIELDS)
 loop {
-    let .Some(u) = stream.next(mut client, std.time.seconds(60))? else { continue }
-    let tick = u.equity()
+    match stream.next(mut client, std.time.seconds(60))? {
+        .Some(.Update(u)) => { let tick = u.equity() ... },
+        .Some(.Down { .. }) => { ... },          // connection lost: the prices you hold may be old
+        .Some(.Back { since, .. }) => { ... },   // connected again: fetch what you missed
+        .None => { ... },                        // nothing came in time
+    }
 }
 ```
 
@@ -91,7 +95,9 @@ let until_canceled: chuck.NewOrder = .Single(chuck.Ticket { legs, pricing, lasts
 - Failed reads are retried up to three times on 429, 5xx and dropped connections. If Schwab names a wait, each retry waits that long, up to a minute.
 - Asking too often fails with `RateLimited`, which carries Schwab's wait in seconds if it gave one. A rate-limited order was not placed, and is not retried.
 - A stream update holds only the fields that changed. `None` means "as before".
-- `Stream.next` reconnects and subscribes again by itself. Updates sent while the link was down are lost.
-- Schwab allows one stream per user at a time.
+- `Stream.next` reconnects and subscribes again by itself. It reports each outage once, with `Down` and then `Back`. Updates sent in between may be lost, and chuck does not fetch them: use `candles` or `quotes` for prices and `orders` for fills.
+- A dead connection can take 35 seconds to notice. `since` is when Schwab was last heard from.
+- Schwab allows one stream per user at a time, and a new one ends the one before. When that happens, `Stream.next` fails with `StreamInUse` from then on and does not reconnect. Calling `Stream.connect` again cuts the other program off.
+- A subscription Schwab refuses is dropped, and `Stream.next` fails once to say so. You can go on calling it.
 - Cash accounts have no `buying_power` or `equity`; use `cash_available_for_trading`.
 - Quotes and balances are `f64`. Order prices are exact decimals.
