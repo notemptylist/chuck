@@ -1,0 +1,38 @@
+#!/bin/sh
+# builds the sample program in docs/setup.md against the committed code here, and runs it.
+#
+# readers get the tag the guide names. this uses the current commit instead, so a change that
+# breaks the sample shows up before it is released. it never contacts schwab.
+set -eu
+
+root=$(cd "$(dirname "$0")/.." && pwd)
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+mkdir "$work/app" "$work/home"
+
+awk -v dir="$work/app" '
+    /^```blood [a-z]+\.blood$/ { file = dir "/" $2; next }
+    /^```/ { file = "" }
+    file { print > file }
+' "$root/docs/setup.md"
+
+# a new path every time, since blood does not look again at an address it has already fetched.
+git clone -q --depth 1 "file://$root" "$work/chuck"
+commit=$(git -C "$work/chuck" rev-parse HEAD)
+sed "s|url: \"https://github.com/notemptylist/chuck.git\", tag: \"[^\"]*\"|url: \"file://$work/chuck\", rev: \"$commit\"|" \
+    "$work/app/package.blood" > "$work/package"
+if ! grep -q "$commit" "$work/package"; then
+    echo "docs/setup.md no longer names chuck by url and tag" >&2
+    exit 1
+fi
+mv "$work/package" "$work/app/package.blood"
+
+cd "$work/app"
+blood pkg lock
+blood check
+blood build app.main -o "$work/sample"
+
+HOME="$work/home"
+export HOME
+"$root/scripts/expect-failure" 'set SCHWAB_APP_KEY' env -u SCHWAB_APP_KEY "$work/sample"
+"$root/scripts/expect-failure" 'LoginRequired' env SCHWAB_APP_KEY=k SCHWAB_APP_SECRET=s "$work/sample"
