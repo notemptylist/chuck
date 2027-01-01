@@ -2,6 +2,16 @@
 
 Until 1.0, a new middle number (0.1 to 0.2) may break callers, and **Breaking** says how. A new last number does not.
 
+## Unreleased
+
+### Breaking
+
+- `Stream.next` now returns `StreamEvent` instead of `Update`. Write `.Some(.Update(u))` where you had `.Some(u)`, and decide what to do about `Down` and `Back`.
+
+### Added
+
+- `StreamEvent.Down` and `StreamEvent.Back` say when a stream loses its connection and when it is back, with the times between which updates may be missing. Reconnecting used to be silent.
+
 ## 0.3.0 (2026-12-31)
 
 Nothing here breaks callers of 0.2.1.

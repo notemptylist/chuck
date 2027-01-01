@@ -106,24 +106,55 @@ priv fn serve_twice(listener: std.os.Fd, deadline: u64) -> str
     }
 }
 
-/// subscribes, then describes the next four answers. the link is cut after the second.
-priv fn read_four(mut client: Client) -> Vec<str>
+/// drops one connection before it says anything, so that the client has to try again.
+priv fn hang_up(listener: std.os.Fd, deadline: u64) needs { std.sys.Clock, std.sys.Net } fails { std.sys.IoError } {
+    std.sys.Net.close_quiet(accept_before(listener, deadline)?)
+}
+
+/// like [[serve_twice]], but the first attempt to reconnect fails.
+priv fn serve_after_failure(listener: std.os.Fd, deadline: u64) -> str
+    needs { std.sys.Clock, std.sys.Net, std.sys.Poll, tls.Tls } {
+    let tick = r#"{"data":[{"service":"LEVELONE_EQUITIES","timestamp":1,"content":[{"key":"AAPL","3":1.5}]}]}"#
+    try {
+        let _ = serve_once(listener, deadline, tick, false)?
+        hang_up(listener, deadline)?
+        serve_once(listener, deadline, tick, true)?
+    } catch {
+        std.sys.IoError { kind, path } => "server failed: $path: $kind",
+        tls.Error.Cert { .. } | tls.Error.Alert { .. } | tls.Error.Protocol { .. } | tls.Error.Truncated { .. }
+            | tls.Error.Io { .. } | tls.Error.Disabled => "server failed: tls",
+        std.io.TooLong { .. } => "server failed: header too long",
+        std.Malformed { .. } => "server failed: not utf-8",
+    }
+}
+
+/// subscribes, then describes one answer for each wait in milliseconds.
+priv fn read_events(mut client: Client, waits: [i64]) -> Vec<str>
     needs { http.Client, http.HostLookup, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, tls.Tls }
     fails { Error } {
+    let started = std.sys.Clock.wall()
     let stream = connect_with(mut client, http.WsDialConfig { allow_insecure: true, allow_private_ips: true })?
     defer stream.close()
     stream.subscribe(.Equities, ["AAPL", "MSFT"], [0, 3])
     let out: Vec<str> = []
-    for ms in [3_000i64, 3_000, 3_000, 50] {
+    let lost: Option<std.time.Timestamp> = .None
+    for ms in waits {
         match stream.next(mut client, std.time.millis(ms))? {
-            .Some(u) => out.push("${u.key} ${u.number(3) ?? 0.0}"),
+            .Some(.Update(u)) => out.push("${u.key} ${u.number(3) ?? 0.0}"),
+            .Some(.Down { since }) => {
+                lost = .Some(since)
+                out.push(if since.ns >= started.ns { "down" } else { "down, since too early" })
+            },
+            .Some(.Back { since, until }) => {
+                out.push(if lost == .Some(since) && until.ns >= since.ns { "back" } else { "back, with wrong times" })
+            },
             .None => out.push("none"),
         }
     }
     out
 }
 
-test "a dropped stream reconnects and subscribes again" {
+test "a dropped stream says so, reconnects and subscribes again" {
     provide {
         tls.Disabled, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty,
         http.LiteralLookup, std.tasks.Tasks = std.tasks.PoolTasks, std.sys.MemFs, http.Client.Stub(.empty()),
@@ -136,10 +167,31 @@ test "a dropped stream reconnects and subscribes again" {
         let deadline = std.sys.Clock.now() + 10_000_000_000
         let (got, resent) = scope {
             let server = fork { serve_twice(listener, deadline) }
-            let got = try read_four(mut client)
+            let got = try read_events(mut client, [3_000, 3_000, 3_000, 3_000, 3_000, 50])
             (got, server.join_ok())
         }
-        assert got == .Ok(["AAPL 1.5", "MSFT 2.5", "AAPL 3.5", "none"])
+        assert got == .Ok(["AAPL 1.5", "MSFT 2.5", "down", "back", "AAPL 3.5", "none"])
+        assert resent.contains("\"keys\":\"AAPL,MSFT\",\"fields\":\"0,3\"")
+    }
+}
+
+test "an outage is reported once, however many tries it takes" {
+    provide {
+        tls.Disabled, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty,
+        http.LiteralLookup, std.tasks.Tasks = std.tasks.PoolTasks, std.sys.MemFs, http.Client.Stub(.empty()),
+    } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let client = signed_in()?
+        http.ClientStubCtrl.on_get("/trader/v1/userPreference", 200, "{\"streamerInfo\":[{\"streamerSocketUrl\":\"ws://127.0.0.1:$port/ws\",\"schwabClientCustomerId\":\"c\",\"schwabClientCorrelId\":\"r\",\"schwabClientChannel\":\"N9\",\"schwabClientFunctionId\":\"F\"}]}")
+        let deadline = std.sys.Clock.now() + 10_000_000_000
+        let (got, resent) = scope {
+            let server = fork { serve_after_failure(listener, deadline) }
+            let got = try read_events(mut client, [3_000, 3_000, 50, 5_000, 3_000])
+            (got, server.join_ok())
+        }
+        assert got == .Ok(["AAPL 1.5", "down", "none", "back", "AAPL 1.5"])
         assert resent.contains("\"keys\":\"AAPL,MSFT\",\"fields\":\"0,3\"")
     }
 }

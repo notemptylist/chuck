@@ -60,9 +60,17 @@ priv fn watch(mut client: chuck.Client, symbols: [str])
     defer stream.close()
     stream.subscribe(.Equities, symbols, chuck.EQUITY_FIELDS)
     loop {
-        let .Some(u) = stream.next(mut client, std.time.seconds(60))? else { continue }
-        let t = u.equity()
-        std.sys.Stdio.write_out("${u.key}  last ${show(t.last)}  bid ${show(t.bid)}  ask ${show(t.ask)}  volume ${show(t.volume)}\n")?
+        match stream.next(mut client, std.time.seconds(60))? {
+            .Some(.Update(u)) => {
+                let t = u.equity()
+                std.sys.Stdio.write_out("${u.key}  last ${show(t.last)}  bid ${show(t.bid)}  ask ${show(t.ask)}  volume ${show(t.volume)}\n")?
+            },
+            .Some(.Down { since }) => std.sys.Stdio.eprintln("connection lost. last heard at ${std.time.format_rfc3339(since)}"),
+            .Some(.Back { since, until }) => {
+                std.sys.Stdio.eprintln("connected again. changes from ${std.time.format_rfc3339(since)} to ${std.time.format_rfc3339(until)} may be missing")
+            },
+            .None => (),
+        }
     }
 }
 
