@@ -2,7 +2,7 @@
 
 Until 1.0, a new middle number (0.1 to 0.2) may break callers, and **Breaking** says how. A new last number does not.
 
-## Unreleased
+## 0.5.0 (2027-01-01)
 
 ### Breaking
 
@@ -10,8 +10,8 @@ Until 1.0, a new middle number (0.1 to 0.2) may break callers, and **Breaking** 
 
 ### Added
 
-- `Client.option_chain` lists the options of a stock or index with their prices, greeks, volume and open interest. `ChainFilter` narrows it by side, expiration, strike and number of strikes. Tried against Schwab with one stock, by expiration and number of strikes. Bid, ask, volatility, delta and open interest came back. The other fields and filters, and indexes, have not been checked.
-- `Client.option_expirations` lists the days on which options expire. Tried against Schwab with one stock.
+- `Client.option_chain` lists the options of a stock or index with their prices, greeks, volume and open interest. `ChainFilter` narrows it by side, expiration, strike and number of strikes. `OptionChain.truncated` says when Schwab left contracts out. Every field and filter has been tried against Schwab, with `AAPL` and `$SPX`.
+- `Client.option_expirations` lists the days on which options expire. Tried against Schwab with `AAPL` and `$SPX`.
 - `OptionSymbol` reads and writes the 21 character symbols that orders take, with exact strikes.
 - `expirations` and `chain` in the quotes example.
 
