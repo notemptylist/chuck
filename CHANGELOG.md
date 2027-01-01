@@ -2,6 +2,13 @@
 
 Until 1.0, a new middle number (0.1 to 0.2) may break callers, and **Breaking** says how. A new last number does not.
 
+## Unreleased
+
+### Added
+
+- `Client.orders_like` helps after `OrderUncertain`. It lists recent orders for the same symbol, side and quantity as the one you sent. It only reads, and never decides or sends anything. Tried against Schwab with single stock orders, not with groups, and not yet after a reply that was really lost.
+- `find` in the quotes example lists such orders from the last seven days.
+
 ## 0.4.0 (2026-12-31)
 
 ### Breaking

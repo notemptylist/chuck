@@ -370,3 +370,74 @@ test "a bad or refused replacement is a plain error" {
             .Err(.Api { status: 400, body: "already filled" })
     }
 }
+
+/// one listed order as json. `legs` are `INSTRUCTION QUANTITY SYMBOL`.
+priv fn listed(id: u64, legs: [str], children: [str]) -> str {
+    let parts: Vec<str> = []
+    for l in legs {
+        let w = l.split(" ")
+        parts.push("{\"instruction\":\"${w[0]}\",\"quantity\":${w[1]},\"instrument\":{\"assetType\":\"EQUITY\",\"symbol\":\"${w[2]}\"}}")
+    }
+    "{\"orderId\":$id,\"status\":\"WORKING\",\"orderLegCollection\":[${std.text.join(parts, ",")}],\"childOrderStrategies\":[${std.text.join(children.to_vec(), ",")}]}"
+}
+
+/// the ids [[Client.orders_like]] finds for `order` when schwab lists `all`.
+priv fn like(order: NewOrder, all: [str]) -> Vec<u64>
+    needs { http.Client, http.ClientStubCtrl, std.sys.Clock, std.sys.Fs } fails { Error } {
+    let c = signed_in()?
+    http.ClientStubCtrl.on_get(ORDERS, 200, "[${std.text.join(all.to_vec(), ",")}]")
+    let out: Vec<u64> = []
+    for o in c.orders_like("H", order, std.sys.Clock.wall())? { out.push(o.order_id ?? 0) }
+    out
+}
+
+test "orders like the sent one are found by symbol, side and quantity" {
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Test, std.sys.MemFs } {
+        let all = [
+            listed(1, ["BUY 2.0 INTC"], []), listed(2, ["BUY 3.0 INTC"], []), listed(3, ["SELL 2.0 INTC"], []),
+            listed(4, ["BUY 2.0 AMD"], []), listed(5, ["BUY 2.0 INTC"], []), listed(6, ["BUY 2.0 INTC", "BUY 2.0 AMD"], []),
+        ]
+        assert like(NewOrder.single(.Buy, 2, "INTC", .Limit(dec("9.50")?)), all)? == [1, 5]
+    }
+}
+
+test "a listed order may be written differently from the sent one" {
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Test, std.sys.MemFs } {
+        assert like(NewOrder.single(.Buy, 2, "intc", .Market), [listed(1, ["BUY_TO_COVER 2 INTC"], [])])? == [1]
+    }
+}
+
+test "a spread matches whatever the order of its legs" {
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Test, std.sys.MemFs } {
+        let spread: NewOrder = .Single(Ticket {
+            legs: [Leg { side: .Buy, quantity: 1, symbol: "INTC" }, Leg { side: .Sell, quantity: 1, symbol: "AMD" }],
+            pricing: .NetDebit(dec("1.00")?),
+        })
+        let all = [listed(1, ["SELL 1 AMD", "BUY 1 INTC"], []), listed(2, ["BUY 1 INTC", "BUY 1 AMD"], []), listed(3, ["BUY 1 INTC"], []), listed(4, ["BUY 1 INTC", "BUY 1 INTC"], [])]
+        assert like(spread, all)? == [1]
+    }
+}
+
+test "a group is found by any order in it" {
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Test, std.sys.MemFs } {
+        let exit = Ticket.single(.Sell, 5, "XYZ", .Market)
+        let bracket = NewOrder.bracket(Ticket.single(.Buy, 5, "XYZ", .Market), exit.clone(), exit.clone())
+        let pair = listed(3, [], [listed(4, ["SELL 5 XYZ"], []), listed(5, ["SELL 5 XYZ"], [])])
+        assert like(bracket, [listed(1, ["BUY 5 XYZ"], [pair.clone()]), pair.clone(), listed(9, ["BUY 5 ABC"], []), listed(8, [], [])])? == [1, 3]
+    }
+}
+
+test "looking for an order reads once, from a minute before to a minute from now" {
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Test, std.sys.MemFs } {
+        let c = signed_in()?
+        http.ClientStubCtrl.on_get(ORDERS, 200, "[]")
+        let order = NewOrder.single(.Buy, 1, "INTC", .Market)
+        let now = std.sys.Clock.wall()
+        assert c.orders_like("H", order, std.time.Timestamp { ns: now.ns - 30_000_000_000 })?.is_empty()
+        let from = schwab_time(std.time.Timestamp { ns: now.ns - 90_000_000_000 })
+        let to = schwab_time(std.time.Timestamp { ns: now.ns + 60_000_000_000 })
+        let sent = http.ClientStubCtrl.requests()
+        assert sent.len() == 1 && sent[0].url.ends_with("?fromEnteredTime=${encoded(from)}&toEnteredTime=${encoded(to)}")
+        assert (try c.orders_like("H", NewOrder.single(.Buy, 0, "INTC", .Market), now)) is .Err(.BadOrder(_))
+    }
+}
