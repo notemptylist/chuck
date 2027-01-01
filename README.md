@@ -63,10 +63,10 @@ let order = chuck.NewOrder.single(.BuyToOpen, 1, chain.contracts[0].symbol, .Lim
 let parts = chuck.OptionSymbol.parse("AAPL  240517P00190000")?    // and parts.symbol() to go back
 ```
 
-- Tried against Schwab with one stock: expirations, and a chain with bid, ask, volatility, delta and open interest. The other fields, filtering by side or strike, and indexes have not been checked.
+- Tried against Schwab with `AAPL` and `$SPX`.
 - Strikes are exact decimals. Prices and greeks are `f64`, and `None` if Schwab gives none.
 - Each contract's `json` holds everything Schwab said about it.
-- A busy symbol has thousands of contracts, so use a filter.
+- A busy symbol has thousands of contracts, so use a filter. `chain.truncated` is true if Schwab left some out.
 
 ## Orders
 
