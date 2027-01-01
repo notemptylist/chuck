@@ -2,7 +2,7 @@
 
 An unofficial Blood client for the Charles Schwab Trader API. Not affiliated with Schwab.
 
-**Status:** early. It covers login, token refresh, accounts, quotes, price history, market hours, option chains, streaming and basic orders. **Placing, replacing and cancelling have each worked with a real order for one share of stock. Options, trailing stops, closing orders and order groups have not been placed for real.** Blood's `http` package is pre-alpha and unaudited.
+**Status:** early. It covers login, token refresh, accounts, quotes, price history, market hours, option chains, transactions, streaming and basic orders. **Placing, replacing and cancelling have each worked with a real order for one share of stock. Options, trailing stops, closing orders and order groups have not been placed for real.** Blood's `http` package is pre-alpha and unaudited.
 
 ## Try it
 
@@ -20,6 +20,7 @@ blood run quotes_example.main -- chain AAPL 2027-01-15
 blood run quotes_example.main -- orders
 blood run quotes_example.main -- open
 blood run quotes_example.main -- fills 365
+blood run quotes_example.main -- transactions 365
 blood run quotes_example.main -- find buy 1 AAPL
 blood run quotes_example.main -- preview buy 1 AAPL 10.00
 ```
@@ -92,7 +93,15 @@ let all = client.all_orders(from, to)?            // every account, up to 60 day
 let open = all.filter { o => o.is_open() }        // a status chuck does not know counts as open
 ```
 
-Prices are before fees, which Schwab does not list with orders.
+Prices are before fees, which Schwab does not list with orders. Transactions have them:
+
+```blood
+for t in client.transactions(hash, from, to, [.Trade])? {    // leave out the kinds for all of them
+    ...    // t.order_id, t.net_amount after fees, t.fees(), and t.items for what moved and each fee
+}
+```
+
+`fees()` is `None` if a trade's parts do not add up to its net amount. Schwab gives at most a year at once. One order can have several transactions. chuck does not work out profit and loss.
 
 A `NewOrder` is one order or a group. Previewing and placing work the same for both:
 

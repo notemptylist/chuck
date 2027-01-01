@@ -1,0 +1,131 @@
+namespace chuck
+
+/// what to ask [[Client.transactions]] for.
+@derive(Copy, std.Eq, std.Show)
+pub enum TransactionKind {
+    Trade,
+    /// shares or contracts that came or went without a trade, as when an option expires or is assigned.
+    ReceiveAndDeliver,
+    DividendOrInterest,
+    AchReceipt,
+    AchDisbursement,
+    CashReceipt,
+    CashDisbursement,
+    ElectronicFund,
+    WireOut,
+    WireIn,
+    Journal,
+    Memorandum,
+    MarginCall,
+    MoneyMarket,
+    SmaAdjustment,
+}
+
+priv fn TransactionKind.wire_name(k: TransactionKind) -> str {
+    match k {
+        .Trade => "TRADE",
+        .ReceiveAndDeliver => "RECEIVE_AND_DELIVER",
+        .DividendOrInterest => "DIVIDEND_OR_INTEREST",
+        .AchReceipt => "ACH_RECEIPT",
+        .AchDisbursement => "ACH_DISBURSEMENT",
+        .CashReceipt => "CASH_RECEIPT",
+        .CashDisbursement => "CASH_DISBURSEMENT",
+        .ElectronicFund => "ELECTRONIC_FUND",
+        .WireOut => "WIRE_OUT",
+        .WireIn => "WIRE_IN",
+        .Journal => "JOURNAL",
+        .Memorandum => "MEMORANDUM",
+        .MarginCall => "MARGIN_CALL",
+        .MoneyMarket => "MONEY_MARKET",
+        .SmaAdjustment => "SMA_ADJUSTMENT",
+    }
+}
+
+/// something that changed an account: a trade, a dividend, a transfer and so on.
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(rename_all: "camelCase")
+pub struct Transaction {
+    @std.Json(rename: "activityId")
+    pub id: u64,
+    /// schwab's name for it, such as `TRADE` or `DIVIDEND_OR_INTEREST`.
+    @std.Json(rename: "type")
+    pub kind: str,
+    pub status: Option<str>,
+    /// such as `2026-05-01T14:00:00+0000`.
+    pub time: Option<str>,
+    pub description: Option<str>,
+    /// the plain number, as in [[AccountId]], and not the hash that calls take.
+    pub account_number: Option<str>,
+    pub trade_date: Option<str>,
+    pub settlement_date: Option<str>,
+    /// the order it came from, for [[Client.order]]. one order can have several transactions.
+    pub order_id: Option<u64>,
+    pub position_id: Option<u64>,
+    /// how much the cash in the account changed, after fees. negative when it went down.
+    pub net_amount: Option<decimal.Decimal>,
+    pub qualified_dividend: Option<bool>,
+    /// what moved, and each fee. a trade lists every kind of fee, also those of zero.
+    @std.Json(rename: "transferItems")
+    pub items: Vec<TransferItem> = [],
+}
+
+/// one part of a [[Transaction]]: a stock, an option, cash or a fee.
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(rename_all: "camelCase")
+pub struct TransferItem {
+    /// the currency, for cash and for fees.
+    pub instrument: Option<Instrument>,
+    /// shares, contracts or dollars. negative when they left the account. a fee is positive here.
+    pub amount: Option<decimal.Decimal>,
+    /// what this part did to the cash in the account. a fee is negative here. outside trades schwab
+    /// gives zero, so look at `net_amount` there.
+    pub cost: Option<decimal.Decimal>,
+    /// for one share, before fees.
+    pub price: Option<decimal.Decimal>,
+    /// such as `COMMISSION` or `SEC_FEE`. `None` if this is not a fee.
+    pub fee_type: Option<str>,
+    /// `OPENING` or `CLOSING`.
+    pub position_effect: Option<str>,
+}
+
+/// everything paid in fees, as a positive number.
+///
+/// `None` for a trade whose parts do not add up to its net amount, since a fee may then be missing.
+/// zero if schwab lists no fees for something other than a trade.
+pub fn Transaction.fees(t: Transaction) -> Option<decimal.Decimal> {
+    let charged = t.items.filter { i => i.fee_type is .Some(_) }
+    if t.kind != "TRADE" && charged.is_empty() { return .Some(decimal.Decimal.ZERO) }
+    let all = total_cost(t.items) ?? return .None
+    if t.net_amount != .Some(all) { return .None }
+    let paid = total_cost(charged) ?? return .None
+    .Some(paid.abs())
+}
+
+/// `None` if a part has no cost.
+priv fn total_cost(items: [TransferItem]) -> Option<decimal.Decimal> {
+    let costs: Vec<decimal.Decimal> = []
+    for i in items { costs.push(i.cost ?? return .None) }
+    let sum: Option<decimal.Decimal> = try decimal.Decimal.sum(costs)
+    sum
+}
+
+/// what changed one account between two times, newest first. no `kinds` means all of them.
+///
+/// schwab refuses more than a year at once, and documents a limit of 3000 without saying which ones
+/// it then leaves out.
+pub fn Client.transactions(mut c: Client, hash: str, from: std.time.Timestamp, to: std.time.Timestamp, kinds: [TransactionKind] = []) -> Vec<Transaction>
+    needs { http.Client, std.sys.Clock, std.sys.Fs } fails { Error } {
+    let path = "/trader/v1/accounts/${encoded(hash)}/transactions?startDate=${encoded(schwab_time(from))}&endDate=${encoded(schwab_time(to))}"
+    if kinds.len > 0 {
+        let names: Vec<str> = []
+        for k in kinds { names.push(k.wire_name()) }
+        path.push("&types=${encoded(std.text.join(names, ","))}")
+    }
+    get_json<Vec<Transaction>>(mut c, path)?
+}
+
+/// one transaction, by the `id` it is listed with.
+pub fn Client.transaction(mut c: Client, hash: str, id: u64) -> Transaction
+    needs { http.Client, std.sys.Clock, std.sys.Fs } fails { Error } {
+    get_json<Transaction>(mut c, "/trader/v1/accounts/${encoded(hash)}/transactions/$id")?
+}

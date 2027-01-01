@@ -13,6 +13,7 @@
 ///     blood run quotes_example.main -- orders
 ///     blood run quotes_example.main -- open
 ///     blood run quotes_example.main -- fills 365
+///     blood run quotes_example.main -- transactions 365
 ///     blood run quotes_example.main -- find buy 1 AAPL
 ///     blood run quotes_example.main -- preview buy 1 AAPL 10.00
 ///     blood run quotes_example.main -- probe AAPL 200.00 300.00
@@ -27,6 +28,8 @@
 /// `open` lists the orders of every account that may still trade, entered in the last 59 days.
 ///
 /// `fills` shows what traded and at what price, in the first account, over the last 30 days or as many as you say.
+///
+/// `transactions` shows what changed the first account's cash, with fees, over as many days.
 ///
 /// `find` lists the last seven days' orders for the same symbol, side and quantity. it only reads.
 ///
@@ -238,17 +241,45 @@ priv fn show_fills(o: chuck.Order) -> u64 needs { std.sys.Stdio } fails { std.sy
     count
 }
 
-priv fn fills(mut client: chuck.Client, args: [str])
-    needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { Usage, chuck.Error, std.sys.IoError } {
-    if args.len > 1 { fail Usage { message: "usage: fills [DAYS]" } }
+/// the number of days to look back: 30 unless given.
+priv fn parse_days(args: [str]) -> u64 fails { Usage } {
     let days: u64 = 30
     if args.len == 1 { days = std.num.parse_u64(args[0]) catch { _ => fail Usage { message: "bad number of days: ${args[0]}" } } }
     if days == 0 || days > 365 { fail Usage { message: "say 1 to 365 days" } }
+    days
+}
+
+priv fn fills(mut client: chuck.Client, args: [str])
+    needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { Usage, chuck.Error, std.sys.IoError } {
+    if args.len > 1 { fail Usage { message: "usage: fills [DAYS]" } }
+    let days = parse_days(args)?
     let now = std.sys.Clock.wall()
     let orders = client.orders(first_account(mut client)?, days_before(now, days.to_i64()), now)?
     let count: u64 = 0
     for o in orders { count += show_fills(o)? }
     std.sys.Stdio.eprintln("$count fills in ${orders.len()} orders in the last $days days")
+}
+
+/// prints trades, dividends, transfers and the like, with what they did to the cash in the account.
+priv fn transactions(mut client: chuck.Client, args: [str])
+    needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { Usage, chuck.Error, std.sys.IoError } {
+    if args.len > 1 { fail Usage { message: "usage: transactions [DAYS]" } }
+    let days = parse_days(args)?
+    let now = std.sys.Clock.wall()
+    let all = client.transactions(first_account(mut client)?, days_before(now, days.to_i64()), now)?
+    for t in all {
+        let net = if t.net_amount is .Some(n) { "$n" } else { "?" }
+        let fees = if t.fees() is .Some(n) { "$n" } else { "?" }
+        std.sys.Stdio.write_out("${t.time ?? "?"}  ${t.kind}  net $net  fees $fees  ${t.description ?? ""}\n")?
+        for i in t.items {
+            if i.fee_type is .Some(_) || i.position_effect is .None { continue }
+            let amount = if i.amount is .Some(n) { "$n" } else { "?" }
+            let price = if i.price is .Some(n) { "$n" } else { "?" }
+            let symbol = if i.instrument is .Some(x) { x.symbol.clone() } else { "?" }
+            std.sys.Stdio.write_out("  $amount $symbol at $price\n")?
+        }
+    }
+    std.sys.Stdio.eprintln("${all.len()} transactions in the last $days days")
 }
 
 priv fn parse_side(word: str) -> chuck.Side fails { Usage } {
@@ -343,7 +374,7 @@ priv fn probe(mut client: chuck.Client, args: [str])
 priv fn run(args: [str])
     needs { http.Client, http.HostLookup, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots, tls.Tls }
     fails { Usage, chuck.Error, std.sys.IoError, std.Malformed } {
-    if args.len == 0 { fail Usage { message: "usage: login | SYMBOL... | watch SYMBOL... | history SYMBOL [WIDTH] | hours [DATE] | expirations SYMBOL | chain SYMBOL DATE [call|put] | orders | open | fills [DAYS] | find buy|sell COUNT SYMBOL | preview buy|sell COUNT SYMBOL PRICE | probe SYMBOL LOW HIGH" } }
+    if args.len == 0 { fail Usage { message: "usage: login | SYMBOL... | watch SYMBOL... | history SYMBOL [WIDTH] | hours [DATE] | expirations SYMBOL | chain SYMBOL DATE [call|put] | orders | open | fills [DAYS] | transactions [DAYS] | find buy|sell COUNT SYMBOL | preview buy|sell COUNT SYMBOL PRICE | probe SYMBOL LOW HIGH" } }
     let config = load_config()?
     if args[0] == "login" {
         std.sys.Stdio.eprintln("open this page and approve the app:\n\n${chuck.authorize_url(config)}\n")
@@ -361,6 +392,7 @@ priv fn run(args: [str])
     if args[0] == "orders" { return list_orders(mut client)? }
     if args[0] == "open" { return open_orders(mut client)? }
     if args[0] == "fills" { return fills(mut client, args[1..args.len])? }
+    if args[0] == "transactions" { return transactions(mut client, args[1..args.len])? }
     if args[0] == "find" { return find(mut client, args[1..args.len])? }
     if args[0] == "preview" { return preview(mut client, args[1..args.len])? }
     if args[0] == "probe" { return probe(mut client, args[1..args.len])? }

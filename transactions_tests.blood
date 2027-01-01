@@ -1,0 +1,67 @@
+namespace chuck
+
+priv const PATH: str = "/trader/v1/accounts/H/transactions"
+
+// the shape of a real option trade, with everything in it made up.
+priv const TRADE: str = r#"{"activityId":101,"time":"2026-05-01T14:00:00+0000","accountNumber":"123","type":"TRADE","status":"VALID","subAccount":"CASH","tradeDate":"2026-05-01T14:00:00+0000","positionId":9,"orderId":55,"netAmount":238.67,"transferItems":[{"instrument":{"assetType":"CURRENCY","status":"ACTIVE","symbol":"CURRENCY_USD","description":"USD currency","instrumentId":1,"closingPrice":0.0},"amount":1.3,"cost":-1.3,"feeType":"COMMISSION"},{"instrument":{"assetType":"CURRENCY","symbol":"CURRENCY_USD"},"amount":0.02,"cost":-0.02,"feeType":"SEC_FEE"},{"instrument":{"assetType":"CURRENCY","symbol":"CURRENCY_USD"},"amount":0.01,"cost":-0.01,"feeType":"OPT_REG_FEE"},{"instrument":{"assetType":"CURRENCY","symbol":"CURRENCY_USD"},"amount":0.0,"cost":-0.0,"feeType":"TAF_FEE"},{"instrument":{"assetType":"OPTION","symbol":"XYZ   260515P00100000","description":"XYZ","putCall":"PUT","strikePrice":100.0,"optionPremiumMultiplier":100},"amount":-2.0,"cost":240.0,"price":1.2,"positionEffect":"CLOSING"}]}"#
+
+priv const DIVIDEND: str = r#"{"activityId":102,"time":"2026-04-01T14:00:00+0000","description":"XYZ dividend","type":"DIVIDEND_OR_INTEREST","status":"VALID","netAmount":12.5,"qualifiedDividend":true,"transferItems":[{"instrument":{"assetType":"CURRENCY","symbol":"CURRENCY_USD"},"amount":12.5,"cost":0.0,"price":0.0}]}"#
+
+priv fn read(json: str) -> Transaction fails { std.json.Bad } { std.json.decode<Transaction>(json)? }
+
+test "transactions decode, with what moved and each fee" {
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Test, std.sys.MemFs } {
+        let c = signed_in()?
+        http.ClientStubCtrl.on_get(PATH, 200, "[$TRADE,$DIVIDEND]")
+        let got = c.transactions("H", at_ms(0), at_ms(1_765_082_024_668))?
+        assert got.len() == 2
+        let t = got[0].clone()
+        assert t.id == 101 && t.kind == "TRADE" && t.order_id == .Some(55) && t.account_number == .Some("123")
+        assert t.net_amount == .Some(dec("238.67")?) && t.time == .Some("2026-05-01T14:00:00+0000")
+        assert t.items.len() == 5
+        assert t.items[0].fee_type == .Some("COMMISSION") && t.items[0].cost == .Some(dec("-1.3")?)
+        let sold = t.items[4].clone()
+        assert sold.fee_type is .None && sold.position_effect == .Some("CLOSING")
+        assert sold.amount == .Some(dec("-2")?) && sold.cost == .Some(dec("240")?) && sold.price == .Some(dec("1.2")?)
+        assert sold.instrument is .Some(i) && i.symbol == "XYZ   260515P00100000"
+        assert got[1].order_id is .None && got[1].qualified_dividend == .Some(true)
+        assert http.ClientStubCtrl.requests()[0].url.ends_with("$PATH?startDate=1970-01-01T00%3A00%3A00.000Z&endDate=2025-12-07T04%3A33%3A44.668Z")
+    }
+}
+
+test "transactions can be narrowed to some kinds" {
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Test, std.sys.MemFs } {
+        let c = signed_in()?
+        http.ClientStubCtrl.on_get(PATH, 200, "[]")
+        assert c.transactions("H", at_ms(0), at_ms(1000), [.Trade, .DividendOrInterest])?.is_empty()
+        assert http.ClientStubCtrl.requests()[0].url.ends_with("&types=TRADE%2CDIVIDEND_OR_INTEREST")
+    }
+}
+
+test "one transaction is asked for by its id" {
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Test, std.sys.MemFs } {
+        let c = signed_in()?
+        http.ClientStubCtrl.on_get("$PATH/101", 200, TRADE)
+        assert c.transaction("H", 101)?.id == 101
+    }
+}
+
+test "fees are what was paid, added up exactly" {
+    assert read(TRADE)?.fees() == .Some(dec("1.33")?)
+    // the same for a purchase, where the net amount is negative.
+    let bought = read(TRADE.replace("\"cost\":240.0", "\"cost\":-240.0").replace("238.67", "-241.33"))?
+    assert bought.fees() == .Some(dec("1.33")?)
+    // schwab lists none.
+    assert read(DIVIDEND)?.fees() == .Some(dec("0")?)
+}
+
+test "there is no total of fees unless the parts add up to the net amount" {
+    assert read(TRADE.replace("238.67", "238.66"))?.fees() is .None
+    assert read(TRADE.replace("\"netAmount\":238.67,", ""))?.fees() is .None
+    assert read(TRADE.replace("\"cost\":-0.02,", ""))?.fees() is .None
+    assert read(r#"{"activityId":1,"type":"TRADE","netAmount":5.0,"transferItems":[]}"#)?.fees() is .None
+}
+
+test "a kind chuck does not know is kept" {
+    assert read(r#"{"activityId":1,"type":"SOMETHING_NEW"}"#)?.kind == "SOMETHING_NEW"
+}
