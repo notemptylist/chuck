@@ -10,6 +10,8 @@ priv struct Subscription {
     service: Service,
     keys: Vec<str>,
     fields: Vec<u64>,
+    /// the request that last asked for it.
+    sent_as: u64 = 0,
 }
 
 /// what [[Stream.next]] has to report.
@@ -36,6 +38,10 @@ pub linear struct Stream {
     priv dial: http.WsDialConfig,
     priv subs: Vec<Subscription>,
     priv pending: Vec<Update>,
+    /// refusals the caller has not heard about yet.
+    priv refused: Vec<Error>,
+    /// set once another stream took over, as schwab put it. nothing is sent after that.
+    priv in_use: Option<str>,
     priv request_id: u64,
     /// when the server was last heard from.
     priv heard: u64,
@@ -64,7 +70,7 @@ priv fn open_link(mut client: Client, dial: http.WsDialConfig) -> Link
         match read_message(mut conn, deadline) {
             .Text(text) => {
                 let m = parse_message(text) catch { std.json.Bad { .. } => fail .BadReply("unreadable stream login reply") }
-                if m.refused is .Some(r) { fail .Stream { code: r.0, message: r.1.clone() } }
+                if !m.refusals.is_empty() { fail refusal_error(m.refusals[0]) }
                 if m.logged_in { break }
             },
             .Quiet => fail .Network("no reply to the stream login"),
@@ -116,6 +122,8 @@ priv fn connect_with(mut client: Client, move dial: http.WsDialConfig) -> Stream
         dial,
         subs: [],
         pending: [],
+        refused: [],
+        in_use: .None,
         request_id: 0,
         heard: std.sys.Clock.now(),
         heard_at: std.sys.Clock.wall(),
@@ -126,7 +134,8 @@ priv fn connect_with(mut client: Client, move dial: http.WsDialConfig) -> Stream
 
 /// asks for `fields` of `keys`, replacing whatever this service was sending before.
 ///
-/// it lasts across reconnects. if schwab refuses it, a later [[Stream.next]] fails with `Stream`.
+/// it lasts across reconnects. if schwab refuses it, a later [[Stream.next]] fails with
+/// `SymbolLimit` or `Stream`, and it is dropped.
 pub fn Stream.subscribe(mut s: Stream, service: Service, keys: [str], fields: [u64])
     needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, tls.Tls } {
     s.forget(service)
@@ -153,8 +162,9 @@ priv fn Stream.forget(mut s: Stream, service: Service) {
 /// while the link is down this sends nothing: reconnecting sends every subscription again.
 priv fn Stream.send_subscription(mut s: Stream, at: u64, command: str)
     needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, tls.Tls } {
-    if s.retry is .Some(_) { return }
+    if s.retry is .Some(_) || s.in_use is .Some(_) { return }
     s.request_id += 1
+    s.subs[at].sent_as = s.request_id
     let text = subscription_text(s.info, s.request_id, command, s.subs[at])
     let now = std.sys.Clock.now()
     s.conn.send_text(text, now + REPLY_NS) catch {
@@ -162,10 +172,23 @@ priv fn Stream.send_subscription(mut s: Stream, at: u64, command: str)
     }
 }
 
+/// notes what a refusal means for the stream, and keeps it for the caller.
+priv fn Stream.refuse(mut s: Stream, r: Refusal) needs { std.sys.Clock } {
+    if r.code == IN_USE {
+        s.in_use = .Some(r.message.clone())
+        return
+    }
+    if r.code == STOPPED { s.retry = .Some((std.sys.Clock.now(), FIRST_BACKOFF_NS)) }
+    s.subs = s.subs.filter { x => !refuses(r, x) }
+    s.refused.push(refusal_error(r))
+}
+
 /// the next event, or `None` if none came within `wait`.
 ///
 /// a lost connection gives `Down`. later calls reopen it, waiting longer after each failure, send the
 /// subscriptions again and give `Back`. while it is down, `None` only means that it is still down.
+///
+/// after `StreamInUse` every call fails the same way. after any other failure you can go on calling.
 pub fn Stream.next(mut s: Stream, mut client: Client, wait: std.time.Duration) -> Option<StreamEvent>
     needs { http.Client, http.HostLookup, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, tls.Tls }
     fails { Error } {
@@ -173,6 +196,8 @@ pub fn Stream.next(mut s: Stream, mut client: Client, wait: std.time.Duration) -
     loop {
         let ready: Option<Update> = try s.pending.pop()
         if move ready is .Some(u) { return .Some(.Update(u)) }
+        if s.refused.try_remove(0) is .Some(e) { fail e }
+        if s.in_use is .Some(why) { fail .StreamInUse(why.clone()) }
         let now = std.sys.Clock.now()
         if s.retry is .Some(r) {
             if s.down_since is .None {
@@ -200,7 +225,7 @@ pub fn Stream.next(mut s: Stream, mut client: Client, wait: std.time.Duration) -
                 let m = parse_message(text) catch { e => fail .BadReply("stream: ${e.format()}") }
                 // reversed, because `pop` takes from the end.
                 while !m.updates.is_empty() { s.pending.push(m.updates.pop() catch { NotFound {} => break }) }
-                if m.refused is .Some(r) { fail .Stream { code: r.0, message: r.1.clone() } }
+                for r in m.refusals { s.refuse(r) }
             },
             .Quiet => {
                 if silent_at <= deadline { s.retry = .Some((now, FIRST_BACKOFF_NS)) } else { return .None }
@@ -215,7 +240,8 @@ priv fn Stream.reopen(mut s: Stream, mut client: Client, backoff: u64)
     needs { http.Client, http.HostLookup, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, tls.Tls }
     fails { Error } {
     let link = open_link(mut client, s.dial) catch {
-        Error.Network(_) => {
+        // schwab may still be holding our own lost connection, so being in use is worth another try.
+        Error.Network(_) | Error.StreamInUse(_) => {
             s.retry = .Some((std.sys.Clock.now() + backoff, std.num.min(backoff * 2, MAX_BACKOFF_NS)))
             return
         },
@@ -233,6 +259,6 @@ priv fn Stream.reopen(mut s: Stream, mut client: Client, backoff: u64)
 
 /// says goodbye and closes the connection.
 pub fn Stream.close(move s: Stream) needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, tls.Tls } {
-    let Stream { conn, retry, .. } = move s
-    if retry is .Some(_) { conn.abort() } else { conn.close(http.WsClose.normal(), 2_000) }
+    let Stream { conn, retry, in_use, .. } = move s
+    if retry is .Some(_) || in_use is .Some(_) { conn.abort() } else { conn.close(http.WsClose.normal(), 2_000) }
 }
