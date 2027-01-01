@@ -6,8 +6,10 @@ pub struct Config {
     pub app_secret: std.Redacted<str>,
     /// must match the callback url registered with schwab exactly.
     pub callback_url: str = "https://127.0.0.1",
-    /// written with mode 0600. the tokens in it are not encrypted.
-    pub token_file: str,
+    /// where [[login]] and [[Client.open]] keep the login. written with mode 0600, and not encrypted.
+    ///
+    /// leave it out to keep the login yourself, with [[login_in_memory]] and [[Client.resume]].
+    pub token_file: str = "",
 }
 
 /// refuses a config that schwab would certainly reject.
@@ -15,5 +17,17 @@ pub fn Config.validate(c: Config) fails { Error } {
     if c.app_key.is_empty() { fail .Config("app_key is empty") }
     if c.app_secret.expose().is_empty() { fail .Config("app_secret is empty") }
     if !c.callback_url.starts_with("https://") { fail .Config("callback_url must start with https://") }
-    if c.token_file.is_empty() || c.token_file.ends_with("/") { fail .Config("token_file must name a file") }
+    if c.token_file.ends_with("/") { fail .Config("token_file must name a file") }
+}
+
+/// for a client that keeps its login in a file.
+priv fn check_with_file(c: Config) fails { Error } {
+    c.validate()?
+    if c.token_file.is_empty() { fail .Config("token_file must name a file") }
+}
+
+/// for a client whose caller keeps the login. a file here would never be written.
+priv fn check_without_file(c: Config) fails { Error } {
+    c.validate()?
+    if !c.token_file.is_empty() { fail .Config("leave out token_file when you keep the login yourself") }
 }

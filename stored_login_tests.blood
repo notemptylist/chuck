@@ -1,0 +1,91 @@
+namespace chuck
+
+priv const CALLBACK: str = "https://127.0.0.1/?code=C0.abc%40&session=x"
+
+priv fn no_file() -> Config { Config { app_key: "key", app_secret: std.Redacted.new("secret") } }
+
+priv fn answer_tokens(access: str, refresh: str) needs { http.ClientStubCtrl } {
+    http.ClientStubCtrl.clear_routes()
+    http.ClientStubCtrl.on_post("/v1/oauth/token", 200, r#"{"access_token":"$A","refresh_token":"$R","expires_in":1800}"#.replace("$$A", access).replace("$$R", refresh))
+    http.ClientStubCtrl.on_get("/x", 200, "{}")
+}
+
+/// the login the caller is asked to save.
+priv fn to_save(c: Client) -> str {
+    if c.login_to_save() is .Some(s) { s.expose().to_owned() } else { "" }
+}
+
+test "a login kept by the caller survives a restart and never touches the disk" {
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Test, std.sys.MemFs } {
+        answer_tokens("a1", "r1")
+        let c = login_in_memory(no_file(), CALLBACK)?
+        let saved = to_save(c)
+        assert !saved.is_empty()
+        c.login_saved()
+        assert c.login_to_save() is .None
+        std.sys.Clock.Test.advance(std.time.seconds(100))
+        let again = Client.resume(no_file(), saved)?
+        assert again.login_to_save() is .None
+        assert again.login_expires_in() == 7 * DAY_S - 100
+        let _ = again.get_raw("/x")?
+        let sent = http.ClientStubCtrl.requests()
+        assert sent[sent.len() - 1].headers.get("Authorization") == .Some("Bearer a1")
+        assert std.sys.Fs.list("/")?.is_empty()
+    }
+}
+
+test "a renewed login is offered until the caller says it is saved" {
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Test, std.sys.MemFs } {
+        answer_tokens("a1", "r1")
+        let c = login_in_memory(no_file(), CALLBACK)?
+        c.login_saved()
+        answer_tokens("a2", "r2")
+        std.sys.Clock.Test.advance(std.time.seconds(1800))
+        let _ = c.get_raw("/x")?
+        // asking does not count as saving, so a failed save can be tried again.
+        let saved = to_save(c)
+        assert !saved.is_empty() && to_save(c) == saved
+        c.login_saved()
+        assert c.login_to_save() is .None
+        let again = Client.resume(no_file(), saved)?
+        assert again.tokens.access == "a2" && again.tokens.refresh == "r2"
+        assert again.login_expires_in() == 7 * DAY_S - 1800
+        assert std.sys.Fs.list("/")?.is_empty()
+    }
+}
+
+test "an ended or damaged login cannot be resumed" {
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Test, std.sys.MemFs } {
+        answer_tokens("hunter2", "hunter3")
+        let saved = to_save(login_in_memory(no_file(), CALLBACK)?)
+        let r = try Client.resume(no_file(), saved[0..saved.len() - 1])
+        assert r is .Err(.Storage(_))
+        let .Err(e) = r else { return }
+        assert !"$e".contains("hunter")
+        assert (try Client.resume(no_file(), "")) is .Err(.Storage(_))
+        std.sys.Clock.Test.advance(std.time.seconds(7 * DAY_S))
+        assert (try Client.resume(no_file(), saved)) is .Err(.LoginRequired)
+    }
+}
+
+test "the login to save is hidden when shown" {
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Test, std.sys.MemFs } {
+        answer_tokens("hunter2", "hunter3")
+        let c = login_in_memory(no_file(), CALLBACK)?
+        assert !"${c.login_to_save()}".contains("hunter")
+    }
+}
+
+test "the two ways to keep a login are not mixed up" {
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Test, std.sys.MemFs } {
+        // forgetting the file must not quietly lose the login.
+        assert (try login(no_file(), CALLBACK)) is .Err(.Config(_))
+        assert (try Client.open(no_file())) is .Err(.Config(_))
+        // and a file that would be ignored is a mistake too.
+        assert (try login_in_memory(test_config(), CALLBACK)) is .Err(.Config(_))
+        assert (try Client.resume(test_config(), "{}")) is .Err(.Config(_))
+        assert http.ClientStubCtrl.request_count() == 0
+        // a client with a file saves by itself.
+        assert signed_in()?.login_to_save() is .None
+    }
+}
