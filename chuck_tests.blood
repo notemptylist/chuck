@@ -258,6 +258,51 @@ test "accounts and positions decode" {
     }
 }
 
+test "one account is asked for by its hash" {
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Test, std.sys.MemFs } {
+        let c = signed_in()?
+        // a cash account leaves out buying power and equity.
+        http.ClientStubCtrl.on(.Get, .Any, 200, r#"{"securitiesAccount":{"type":"CASH","accountNumber":"123","currentBalances":{"cashBalance":10.5,"cashAvailableForTrading":9.25}}}"#)
+        let a = c.account("A/B+C")?
+        assert a.kind == "CASH" && a.positions.is_empty() && a.is_day_trader is .None
+        let .Some(b) = a.current_balances else { fail std.Malformed { at: 0 } }
+        assert b.cash_available_for_trading == .Some(9.25) && b.buying_power is .None && b.equity is .None
+        let _ = c.account("A/B+C", .Positions)?
+        let sent = http.ClientStubCtrl.requests()
+        assert sent[0].url.ends_with("/trader/v1/accounts/A%2FB%2BC")
+        assert sent[1].url.ends_with("/trader/v1/accounts/A%2FB%2BC?fields=positions")
+    }
+}
+
+test "a read that loses its connection is retried, then is a network error" {
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Test, std.sys.MemFs } {
+        let c = signed_in()?
+        http.ClientStubCtrl.on_error(.Get, .Any, .Connect { detail: "refused" })
+        assert (try c.get_raw("/x")) is .Err(.Network(_))
+        assert http.ClientStubCtrl.request_count() == 4
+    }
+}
+
+test "a reply of the wrong shape names the address and is a bad reply" {
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Test, std.sys.MemFs } {
+        let c = signed_in()?
+        http.ClientStubCtrl.on(.Get, .Any, 200, "<html>")
+        let r = try c.account_ids()
+        assert r is .Err(.BadReply(_))
+        let .Err(e) = r else { return }
+        assert "$e".contains("/trader/v1/accounts/accountNumbers")
+        assert (try c.quotes(["AAPL"])) is .Err(.BadReply(_))
+    }
+}
+
+test "asking for no quotes sends nothing" {
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Test, std.sys.MemFs } {
+        let c = signed_in()?
+        assert c.quotes([])?.found.is_empty()
+        assert http.ClientStubCtrl.request_count() == 0
+    }
+}
+
 test "quotes decode and unknown symbols are listed apart" {
     provide { http.Client.Stub(.empty()), std.sys.Clock.Test, std.sys.MemFs } {
         let c = signed_in()?

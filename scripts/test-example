@@ -1,0 +1,30 @@
+#!/bin/sh
+# builds the quotes example and checks what it says when it cannot go on. it never contacts schwab.
+set -eu
+
+root=$(cd "$(dirname "$0")/.." && pwd)
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+mkdir "$work/home"
+
+cd "$root"
+blood build quotes_example.main -o "$work/quotes"
+
+# a home of its own, so that a real login is never used.
+HOME="$work/home"
+export HOME SCHWAB_APP_KEY=k SCHWAB_APP_SECRET=s
+unset SCHWAB_CALLBACK_URL
+says() {
+    text=$1
+    shift
+    "$root/scripts/expect-failure" "$text" "$@"
+}
+says 'usage: login' "$work/quotes"
+says 'set SCHWAB_APP_KEY' env -u SCHWAB_APP_KEY "$work/quotes" AAPL
+says 'not signed in' "$work/quotes" AAPL
+says 'no authorization code' "$work/quotes" login
+says 'must start with https://' env SCHWAB_CALLBACK_URL=http://127.0.0.1 "$work/quotes" AAPL
+
+mkdir -p "$HOME/.chuck"
+echo '{' > "$HOME/.chuck/tokens.json"
+says 'token file:' "$work/quotes" AAPL

@@ -441,3 +441,15 @@ test "looking for an order reads once, from a minute before to a minute from now
         assert (try c.orders_like("H", NewOrder.single(.Buy, 0, "INTC", .Market), now)) is .Err(.BadOrder(_))
     }
 }
+
+test "one order is asked for by its id" {
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Test, std.sys.MemFs } {
+        let c = signed_in()?
+        http.ClientStubCtrl.on_get("/trader/v1/accounts/H/orders/7", 200, r#"{"orderId":7,"status":"FILLED","quantity":1,"filledQuantity":1,"price":10.25}"#)
+        let o = c.order("H", 7)?
+        assert o.order_id == .Some(7) && o.status == .Some("FILLED") && o.price == .Some(dec("10.25")?)
+        assert o.legs.is_empty() && o.children.is_empty()
+        http.ClientStubCtrl.on_get("/trader/v1/accounts/H/orders/8", 404, "no such order")
+        assert (try c.order("H", 8)) == .Err(.Api { status: 404, body: "no such order" })
+    }
+}
