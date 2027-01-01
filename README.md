@@ -6,7 +6,7 @@ An unofficial Blood client for the Charles Schwab Trader API. Not affiliated wit
 
 ## Try it
 
-Register an app at [developer.schwab.com](https://developer.schwab.com) and wait for "Ready For Use". Then:
+Register an app at [developer.schwab.com](https://developer.schwab.com) and wait for "Ready For Use". The [setup guide](docs/setup.md) goes through it step by step, and through using chuck in your own program. Then:
 
 ```sh
 export SCHWAB_APP_KEY=... SCHWAB_APP_SECRET=...
