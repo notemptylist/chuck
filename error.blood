@@ -31,6 +31,8 @@ pub enum Error {
     Stream { service: str, code: i64, message: str },
     /// the order is malformed. nothing was sent.
     BadOrder(str),
+    /// this is not an option symbol, or cannot be made into one. see [[OptionSymbol]].
+    BadSymbol(str),
     /// no clear answer came back, so the order may or may not have gone through. never just send it
     /// again: look at [[Client.orders_like]] first, or at [[Client.order]] after a cancel.
     OrderUncertain(str),

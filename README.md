@@ -2,7 +2,7 @@
 
 An unofficial Blood client for the Charles Schwab Trader API. Not affiliated with Schwab.
 
-**Status:** early. It covers login, token refresh, accounts, quotes, price history, market hours, streaming and basic orders. **Placing, replacing and cancelling have each worked with a real order for one share of stock. Options, trailing stops, closing orders and order groups have not been placed for real.** Blood's `http` package is pre-alpha and unaudited.
+**Status:** early. It covers login, token refresh, accounts, quotes, price history, market hours, option chains, streaming and basic orders. **Placing, replacing and cancelling have each worked with a real order for one share of stock. Options, trailing stops, closing orders and order groups have not been placed for real.** Blood's `http` package is pre-alpha and unaudited.
 
 ## Try it
 
@@ -15,6 +15,8 @@ blood run quotes_example.main -- AAPL MSFT
 blood run quotes_example.main -- watch AAPL MSFT
 blood run quotes_example.main -- history AAPL
 blood run quotes_example.main -- hours
+blood run quotes_example.main -- expirations AAPL
+blood run quotes_example.main -- chain AAPL 2027-01-15
 blood run quotes_example.main -- orders
 blood run quotes_example.main -- open
 blood run quotes_example.main -- fills 365
@@ -48,6 +50,23 @@ loop {
     }
 }
 ```
+
+## Options
+
+```blood
+let days = client.option_expirations("AAPL")?
+let chain = client.option_chain("AAPL", chuck.ChainFilter {
+    right: .Some(.Put), from: .Some(days[0].date), to: .Some(days[0].date), strike_count: .Some(10),
+})?
+for o in chain.contracts { ... }    // symbol, strike, expires, bid, ask, delta, open interest, ...
+let order = chuck.NewOrder.single(.BuyToOpen, 1, chain.contracts[0].symbol, .Limit(price))
+let parts = chuck.OptionSymbol.parse("AAPL  240517P00190000")?    // and parts.symbol() to go back
+```
+
+- Tried against Schwab with one stock: expirations, and a chain with bid, ask, volatility, delta and open interest. The other fields, filtering by side or strike, and indexes have not been checked.
+- Strikes are exact decimals. Prices and greeks are `f64`, and `None` if Schwab gives none.
+- Each contract's `json` holds everything Schwab said about it.
+- A busy symbol has thousands of contracts, so use a filter.
 
 ## Orders
 

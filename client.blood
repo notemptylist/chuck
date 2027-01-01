@@ -106,12 +106,16 @@ pub fn Client.get_raw(mut c: Client, path: str) -> str
     res.text() catch { _ => fail .BadReply("$path: not utf-8") }
 }
 
+/// the most to accept in one reply. a full option chain can pass the 8 MiB that `http` allows.
+priv const MAX_REPLY_BYTES: u64 = 64 * 1024 * 1024
+
 /// one GET with the current access token, and its retries.
 priv fn authorized_get(c: Client, path: str) -> http.ClientResponse
     needs { http.Client, std.sys.Clock } fails { Error } {
     let req = http.ClientRequest.get("$API$path").with_bearer(c.tokens.access) catch {
         _ => fail .BadReply("schwab issued an unusable access token"),
     }
+    req = req.with_max_response_bytes(MAX_REPLY_BYTES)
     let retry = http.RetryConfig.backoff(http.BackoffOptions { attempts: 4, base_ms: 500 })
     http.execute_with_retry(req, move retry) catch { e => fail .Network(e.describe()) }
 }

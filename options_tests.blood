@@ -1,0 +1,137 @@
+namespace chuck
+
+priv fn day(s: str) -> std.time.Date fails { std.Malformed } { std.time.parse_date(s)? }
+
+// written by hand from what other clients say about the reply, and not recorded from schwab.
+priv const CHAIN: str = r#"{"symbol":"AAPL","status":"SUCCESS","isDelayed":false,"underlyingPrice":189.5,"callExpDateMap":{"2024-05-17:3":{"190.0":[{"putCall":"CALL","symbol":"AAPL  240517C00190000","bid":1.2,"ask":1.25,"last":1.22,"mark":1.23,"bidSize":10,"askSize":12,"totalVolume":900,"openInterest":4321,"volatility":21.5,"delta":0.45,"gamma":0.05,"theta":-0.1,"vega":0.07,"rho":0.01,"inTheMoney":false,"multiplier":100.0,"nonStandard":false,"settlementType":"P","quoteTimeInLong":1715700000000,"tradeTimeInLong":1715700000001}]}},"putExpDateMap":{"2024-05-17:3":{"187.5":[{"putCall":"PUT","symbol":"AAPL  240517P00187500","bidPrice":0.9,"askPrice":0.95,"lastPrice":0.91,"markPrice":0.92,"volatility":"NaN","delta":-999.0,"gamma":null,"isInTheMoney":false,"isNonStandard":true}]}}}"#
+
+test "an option symbol is read into its parts" {
+    let s = OptionSymbol.parse("AAPL  240517P00187500")?
+    assert s == OptionSymbol { root: "AAPL", expires: day("2024-05-17")?, right: .Put, strike: dec("187.5")? }
+    assert "${s.strike}" == "187.5"
+    assert "${OptionSymbol.parse("SPXW  240420C05040000")?.strike}" == "5040"
+}
+
+test "an option symbol is written the way schwab writes it" {
+    let cases = ["AAPL  240517P00190000", "SPXW  240420C05040000", "F     270115C00012500", "GOOGL 270115P00000500", "AAPL1 270115C00150000"]
+    for text in cases { assert OptionSymbol.parse(text)?.symbol()? == text }
+}
+
+test "a bad option symbol is refused" {
+    let bad = [
+        "", "AAPL", "AAPL 240517P00190000", "AAPL  240517X00190000", "AAPL  241317P00190000", "AAPL  240230P00190000",
+        "AAPL  240517P0019000x", "AAPL  240517P+0190000", "AAPL  +40517P00190000", "AAPL  240517P00000000",
+        "      240517P00190000", " AAPL 240517P00190000", "A APL 240517P00190000", "aapl  240517P00190000", "AAPL  240517P00190000 ",
+        // as long as a symbol, but the characters do not fall on the same bytes.
+        "AAPLé 240517P0019000",
+    ]
+    for text in bad { assert (try OptionSymbol.parse(text)) is .Err(.BadSymbol(_)) }
+}
+
+test "parts that do not fit an option symbol are refused, not rounded" {
+    let good = OptionSymbol.parse("AAPL  240517P00190000")?
+    for strike in ["0", "-1", "190.0001", "100000"] {
+        assert (try OptionSymbol { strike: dec(strike)?, ..good.clone() }.symbol()) is .Err(.BadSymbol(_))
+    }
+    for root in ["", "TOOLONG", "$$SPX", "BRK/B"] {
+        assert (try OptionSymbol { root: root.clone(), ..good.clone() }.symbol()) is .Err(.BadSymbol(_))
+    }
+    for date in ["1999-12-31", "2100-01-01"] {
+        assert (try OptionSymbol { expires: day(date)?, ..good.clone() }.symbol()) is .Err(.BadSymbol(_))
+    }
+    assert OptionSymbol { strike: dec("99999.999")?, ..good.clone() }.symbol()? == "AAPL  240517P99999999"
+}
+
+test "a chain decodes into calls and puts" {
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Test, std.sys.MemFs } {
+        let c = signed_in()?
+        http.ClientStubCtrl.on_get("/marketdata/v1/chains", 200, CHAIN)
+        let chain = c.option_chain("AAPL")?
+        assert http.ClientStubCtrl.requests()[0].url.ends_with("/marketdata/v1/chains?symbol=AAPL&strategy=SINGLE")
+        assert chain.symbol == "AAPL" && chain.underlying_price == .Some(189.5) && chain.delayed == .Some(false)
+        assert chain.contracts.len() == 2
+        let call = chain.contracts[0].clone()
+        assert call.symbol == "AAPL  240517C00190000"
+        assert call.right == .Call && call.strike == dec("190")? && call.expires == day("2024-05-17")?
+        assert call.bid == .Some(1.2) && call.ask == .Some(1.25) && call.last == .Some(1.22) && call.mark == .Some(1.23)
+        assert call.bid_size == .Some(10.0) && call.ask_size == .Some(12.0)
+        assert call.volume == .Some(900.0) && call.open_interest == .Some(4321.0)
+        assert call.volatility == .Some(21.5) && call.delta == .Some(0.45) && call.gamma == .Some(0.05)
+        assert call.theta == .Some(-0.1) && call.vega == .Some(0.07) && call.rho == .Some(0.01)
+        assert call.multiplier == .Some(100.0) && call.non_standard == .Some(false) && call.in_the_money == .Some(false)
+        assert call.settlement == .Some("P")
+        assert call.quote_time == .Some(1_715_700_000_000) && call.trade_time == .Some(1_715_700_000_001)
+        assert call.json.contains(r#""putCall":"CALL""#)
+    }
+}
+
+test "a contract decodes by either set of names, and placeholders are not numbers" {
+    let put = parse_chain(CHAIN)?.contracts[1].clone()
+    assert put.right == .Put && put.strike == dec("187.5")?
+    assert put.bid == .Some(0.9) && put.ask == .Some(0.95) && put.last == .Some(0.91) && put.mark == .Some(0.92)
+    assert put.volatility is .None && put.delta is .None && put.gamma is .None && put.rho is .None
+    assert put.non_standard == .Some(true) && put.in_the_money == .Some(false)
+}
+
+test "a chain can be narrowed" {
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Test, std.sys.MemFs } {
+        let c = signed_in()?
+        http.ClientStubCtrl.on_get("/marketdata/v1/chains", 200, r#"{"symbol":"$SPX","status":"FAILED","callExpDateMap":{},"putExpDateMap":{}}"#)
+        let filter = ChainFilter {
+            right: .Some(.Put),
+            from: .Some(day("2027-01-15")?),
+            to: .Some(day("2027-02-19")?),
+            strike: .Some(dec("5040.50")?),
+            strike_count: .Some(10),
+        }
+        let chain = c.option_chain("$$SPX", filter)?
+        assert chain.contracts.is_empty() && chain.status == .Some("FAILED")
+        assert http.ClientStubCtrl.requests()[0].url.ends_with("/marketdata/v1/chains?symbol=%24SPX&strategy=SINGLE&contractType=PUT&fromDate=2027-01-15&toDate=2027-02-19&strike=5040.50&strikeCount=10")
+    }
+}
+
+test "a chain reply that holds no chain is refused" {
+    let bad = [
+        r#"{}"#,
+        r#"{"symbol":"AAPL","status":"SUCCESS"}"#,
+        // a contract that cannot be ordered by its symbol.
+        r#"{"symbol":"AAPL","callExpDateMap":{"2024-05-17:3":{"190.0":[{"bid":1.2}]}}}"#,
+        r#"{"symbol":"AAPL","callExpDateMap":{"2024-05-17:3":{"190.0":[{"symbol":"AAPL"}]}}}"#,
+    ]
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Test, std.sys.MemFs } {
+        let c = signed_in()?
+        for text in bad {
+            http.ClientStubCtrl.clear_routes()
+            http.ClientStubCtrl.on_get("/marketdata/v1/chains", 200, text)
+            assert (try c.option_chain("AAPL")) is .Err(.BadReply(_))
+        }
+    }
+}
+
+test "a symbol from a chain fits an order" {
+    let call = parse_chain(CHAIN)?.contracts[0].clone()
+    NewOrder.single(.BuyToOpen, 1, call.symbol, .Limit(dec("1.20")?)).validate()?
+}
+
+test "expirations decode, whichever name the date has" {
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Test, std.sys.MemFs } {
+        let c = signed_in()?
+        http.ClientStubCtrl.on_get("/marketdata/v1/expirationchain", 200, r#"{"status":"SUCCESS","expirationList":[{"expirationDate":"2022-01-07","daysToExpiration":2,"expirationType":"W","settlementType":"P","optionRoots":"SPXW,SPX","standard":true},{"expiration":"2022-01-21"}]}"#)
+        let got = c.option_expirations("$$SPX")?
+        assert http.ClientStubCtrl.requests()[0].url.ends_with("/marketdata/v1/expirationchain?symbol=%24SPX")
+        assert got.len() == 2
+        assert got[0] == Expiration { date: day("2022-01-07")?, days_left: .Some(2), kind: .Some("W"), settlement: .Some("P"), standard: .Some(true), roots: ["SPXW", "SPX"] }
+        assert got[1] == Expiration { date: day("2022-01-21")?, days_left: .None, kind: .None, settlement: .None, standard: .None, roots: [] }
+    }
+}
+
+test "expirations without a list or a date are refused" {
+    provide { http.Client.Stub(.empty()), std.sys.Clock.Test, std.sys.MemFs } {
+        let c = signed_in()?
+        for text in [r#"{}"#, r#"{"expirationList":[{"daysToExpiration":2}]}"#, r#"{"expirationList":[{"expiration":"soon"}]}"#] {
+            http.ClientStubCtrl.clear_routes()
+            http.ClientStubCtrl.on_get("/marketdata/v1/expirationchain", 200, text)
+            assert (try c.option_expirations("AAPL")) is .Err(.BadReply(_))
+        }
+    }
+}
