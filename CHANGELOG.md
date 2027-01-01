@@ -2,6 +2,16 @@
 
 Until 1.0, a new middle number (0.1 to 0.2) may break callers, and **Breaking** says how. A new last number does not.
 
+## Unreleased
+
+### Added
+
+- You can keep the login yourself instead of in a token file, for example encrypted or in a keychain. `login_in_memory` signs in, `Client.login_to_save` gives the login whenever it changed, `Client.login_saved` confirms it is stored, and `Client.resume` picks it up again. Not yet tried against Schwab.
+
+### Changed
+
+- `Config.token_file` can be left out for that. `login` and `Client.open` still refuse a config without one, but `Config.validate` no longer does.
+
 ## 0.5.2 (2027-01-01)
 
 ### Added

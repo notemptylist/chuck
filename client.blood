@@ -8,6 +8,10 @@ pub struct Client {
     priv tokens: Tokens,
     /// the last access token schwab refused, so that it is not used again.
     priv rejected: Option<str> = .None,
+    /// true if the caller keeps the login, so the token file is not used.
+    priv in_memory: bool = false,
+    /// true if the caller has not saved the newest tokens yet.
+    priv unsaved: bool = false,
 }
 
 /// finishes a login. `callback` is the whole url the browser landed on after the user approved.
@@ -16,31 +20,73 @@ pub struct Client {
 /// already in the token file.
 pub fn login(move config: Config, callback: str) -> Client
     needs { http.Client, std.sys.Clock, std.sys.Fs } fails { Error } {
-    config.validate()?
-    let code = code_from_callback(callback)?
-    let form = "grant_type=authorization_code&code=${encoded(code)}&redirect_uri=${encoded(config.callback_url)}"
-    let asked = now_s()
-    let reply = request_tokens(config, form)?
-    let refresh = reply.refresh_token.clone() ?? fail .BadReply("login returned no refresh token")
-    let tokens = Tokens {
-        access: reply.access_token.clone(),
-        refresh,
-        access_expires: asked + reply.expires_in,
-        refresh_expires: asked + REFRESH_LIFE_S,
-    }
+    check_with_file(config)?
+    let tokens = trade_code(config, callback)?
     let lock = lock_tokens(config.token_file)?
     defer lock.release()
     save_tokens(config.token_file, tokens)?
     Client { config, tokens }
 }
 
+/// like [[login]], but keeps the login in memory. save what [[Client.login_to_save]] gives, and use it
+/// with [[Client.resume]] after a restart.
+pub fn login_in_memory(move config: Config, callback: str) -> Client
+    needs { http.Client, std.sys.Clock } fails { Error } {
+    check_without_file(config)?
+    let tokens = trade_code(config, callback)?
+    Client { config, tokens, in_memory: true, unsaved: true }
+}
+
+/// trades the code in the callback for tokens.
+priv fn trade_code(config: Config, callback: str) -> Tokens needs { http.Client, std.sys.Clock } fails { Error } {
+    let code = code_from_callback(callback)?
+    let form = "grant_type=authorization_code&code=${encoded(code)}&redirect_uri=${encoded(config.callback_url)}"
+    let asked = now_s()
+    let reply = request_tokens(config, form)?
+    let refresh = reply.refresh_token.clone() ?? fail .BadReply("login returned no refresh token")
+    Tokens {
+        access: reply.access_token.clone(),
+        refresh,
+        access_expires: asked + reply.expires_in,
+        refresh_expires: asked + REFRESH_LIFE_S,
+    }
+}
+
 /// resumes the login saved in the token file. fails `LoginRequired` if there is none, or it ended.
 pub fn Client.open(move config: Config) -> Client needs { std.sys.Clock, std.sys.Fs } fails { Error } {
-    config.validate()?
+    check_with_file(config)?
     let .Some(tokens) = load_tokens(config.token_file)? else { fail .LoginRequired }
     if tokens.refresh_expires <= now_s() { fail .LoginRequired }
     Client { config, tokens }
 }
+
+/// resumes a login the caller kept. `saved` is what [[Client.login_to_save]] gave, after decrypting it.
+///
+/// fails `LoginRequired` if the login ended, and `Storage` if `saved` is not a login.
+///
+/// programs that share a login this way each renew it by themselves. if several run at once, prefer a
+/// token file, where they take turns.
+pub fn Client.resume(move config: Config, saved: str) -> Client needs { std.sys.Clock } fails { Error } {
+    check_without_file(config)?
+    let tokens = std.json.decode<Tokens>(saved) catch { _ => fail .Storage("this is not a saved login") }
+    if tokens.refresh_expires <= now_s() { fail .LoginRequired }
+    Client { config, tokens, in_memory: true }
+}
+
+/// the login, if it changed since [[Client.login_saved]]. `None` for a client with a token file.
+///
+/// it changes at login and about every 30 minutes of use, so look after each call or two. whoever has
+/// this text can trade in the account, so encrypt it.
+///
+/// a login that was saved late still works, because using it renews it. only if schwab also replaced
+/// the long-lived token is the older one of no use.
+pub fn Client.login_to_save(c: Client) -> Option<std.Redacted<str>> {
+    if !c.in_memory || !c.unsaved { return .None }
+    .Some(std.Redacted.new(std.json.encode(c.tokens)))
+}
+
+/// says that what [[Client.login_to_save]] gave is stored. until then it keeps giving the login.
+pub fn Client.login_saved(mut c: Client) { c.unsaved = false }
 
 /// seconds until the user must log in again. warn them before it reaches zero.
 pub fn Client.login_expires_in(c: Client) -> i64 needs { std.sys.Clock } {
@@ -61,17 +107,27 @@ priv fn is_usable(c: Client) -> bool needs { std.sys.Clock } {
 /// the later ones pick up what the first one saved.
 priv fn refresh_if_due(mut c: Client) needs { http.Client, std.sys.Clock, std.sys.Fs } fails { Error } {
     if is_usable(c) { return }
+    if c.in_memory {
+        renew(mut c)?
+        c.unsaved = true
+        return
+    }
     let lock = lock_tokens(c.config.token_file)?
     defer lock.release()
     if load_tokens(c.config.token_file)? is .Some(saved) { c.tokens = saved }
     if is_usable(c) { return }
+    renew(mut c)?
+    save_tokens(c.config.token_file, c.tokens)?
+}
+
+/// gets a new access token from schwab.
+priv fn renew(mut c: Client) needs { http.Client, std.sys.Clock } fails { Error } {
     let asked = now_s()
     if c.tokens.refresh_expires <= asked { fail .LoginRequired }
     let reply = request_tokens(c.config, "grant_type=refresh_token&refresh_token=${encoded(c.tokens.refresh)}")?
     c.tokens.access = reply.access_token.clone()
     c.tokens.access_expires = asked + reply.expires_in
     if reply.refresh_token is .Some(r) { c.tokens.refresh = r.clone() }
-    save_tokens(c.config.token_file, c.tokens)?
 }
 
 /// what a failed response says, for an error message.

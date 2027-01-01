@@ -134,12 +134,29 @@ let until_canceled: chuck.NewOrder = .Single(chuck.Ticket { legs, pricing, lasts
 
 `main` provides the network: `provide { tls.awslc.Sys, tls.awslc.Live, http.Client.Host }`. See `examples/quotes`.
 
+## Keep the login yourself
+
+The token file is not encrypted. To store the login another way, leave out `token_file`:
+
+```blood
+let client = chuck.login_in_memory(config, callback)?      // or, after a restart:
+let client = chuck.Client.resume(config, decrypt(stored))?
+
+// after calls, since the login is renewed about every 30 minutes of use:
+if client.login_to_save() is .Some(login) {
+    store(encrypt(login.expose()))?
+    client.login_saved()
+}
+```
+
+Anyone with that text can trade in the account until the login ends. Programs that share a login this way do not take turns renewing it, so use one program at a time, or a token file.
+
 ## Good to know
 
 - Schwab ends every login after seven days. Calls then fail with `LoginRequired`; `login_expires_in` lets you warn ahead of time.
 - Access tokens renew by themselves. Processes sharing a token file take turns, so only one refreshes.
 - If Schwab rejects an access token early, a read refreshes it and tries once more. An order is never sent again: it fails with `Api` and status 401, and the next call refreshes first.
-- The token file is **not encrypted**. It is created with mode 0600.
+- The token file is **not encrypted**. It is created with mode 0600. You can [keep the login yourself](#keep-the-login-yourself) instead.
 - Failed reads are retried up to three times on 429, 5xx and dropped connections. If Schwab names a wait, each retry waits that long, up to a minute.
 - Asking too often fails with `RateLimited`, which carries Schwab's wait in seconds if it gave one. A rate-limited order was not placed, and is not retried.
 - A stream update holds only the fields that changed. `None` means "as before".
