@@ -199,11 +199,13 @@ pub struct OptionChain {
     pub underlying_price: Option<f64>,
     /// true when the prices are delayed.
     pub delayed: Option<bool>,
+    /// true when schwab left contracts out. ask for less with a [[ChainFilter]].
+    pub truncated: Option<bool>,
     /// calls first, then puts.
     pub contracts: Vec<OptionContract>,
 }
 
-/// the field under the first of two names that is there. other clients disagree on which one schwab sends.
+/// the field under the first of two names that is there. schwab sends the first, and its guide lists the second.
 priv fn either(c: std.json.Cursor, a: str, b: str) -> Option<std.json.Cursor> fails { std.json.Bad } {
     if c.opt_field(a)? is .Some(v) { return .Some(v) }
     c.opt_field(b)?
@@ -282,6 +284,7 @@ priv fn parse_chain(text: str) -> OptionChain
         status: doc.opt_str("status")?,
         underlying_price: known(doc.opt_field("underlyingPrice")?)?,
         delayed: doc.opt_bool("isDelayed")?,
+        truncated: doc.opt_bool("isChainTruncated")?,
         contracts,
     }
 }

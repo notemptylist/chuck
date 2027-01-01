@@ -76,7 +76,7 @@ test "a contract decodes by either set of names, and placeholders are not number
 test "a chain can be narrowed" {
     provide { http.Client.Stub(.empty()), std.sys.Clock.Test, std.sys.MemFs } {
         let c = signed_in()?
-        http.ClientStubCtrl.on_get("/marketdata/v1/chains", 200, r#"{"symbol":"$SPX","status":"FAILED","callExpDateMap":{},"putExpDateMap":{}}"#)
+        http.ClientStubCtrl.on_get("/marketdata/v1/chains", 200, r#"{"symbol":"$SPX","status":"FAILED","isChainTruncated":true,"callExpDateMap":{},"putExpDateMap":{}}"#)
         let filter = ChainFilter {
             right: .Some(.Put),
             from: .Some(day("2027-01-15")?),
@@ -85,7 +85,7 @@ test "a chain can be narrowed" {
             strike_count: .Some(10),
         }
         let chain = c.option_chain("$$SPX", filter)?
-        assert chain.contracts.is_empty() && chain.status == .Some("FAILED")
+        assert chain.contracts.is_empty() && chain.status == .Some("FAILED") && chain.truncated == .Some(true)
         assert http.ClientStubCtrl.requests()[0].url.ends_with("/marketdata/v1/chains?symbol=%24SPX&strategy=SINGLE&contractType=PUT&fromDate=2027-01-15&toDate=2027-02-19&strike=5040.50&strikeCount=10")
     }
 }
@@ -134,4 +134,17 @@ test "expirations without a list or a date are refused" {
             assert (try c.option_expirations("AAPL")) is .Err(.BadReply(_))
         }
     }
+}
+
+// recorded from schwab on 2027-01-01, and cut down to one contract.
+priv const RECORDED: str = r#"{"symbol":"$SPX","status":"SUCCESS","underlying":null,"strategy":"SINGLE","interval":0.0,"isDelayed":false,"isIndex":true,"interestRate":4.307,"underlyingPrice":7265.61,"volatility":29.0,"daysToExpiration":3.0,"dividendYield":0.0,"numberOfContracts":112,"assetMainType":"INDEX","assetSubType":"","isChainTruncated":false,"ethOptionEligible":true,"hasBinaryOptions":false,"callExpDateMap":{"2027-01-04:3":{"7265.0":[{"putCall":"CALL","symbol":"SPXW  270104C07265000","description":"SPXW 01/04/2027 7265.00 C","exchangeName":"OPR","bid":22.4,"ask":22.9,"last":23.1,"mark":22.65,"bidSize":10,"askSize":5,"bidAskSize":"10X5","lastSize":1,"highPrice":57.43,"lowPrice":16.9,"openPrice":52.3,"closePrice":32.1,"totalVolume":1724,"tradeTimeInLong":1798754353640,"quoteTimeInLong":1798754400064,"netChange":-9.0,"volatility":11.25,"delta":0.423,"gamma":0.005,"theta":-3.176,"vega":2.557,"rho":0.247,"openInterest":0,"timeValue":22.49,"theoreticalOptionValue":22.639,"theoreticalVolatility":29.0,"optionDeliverablesList":[{"symbol":"$SPX","assetType":"STOCK","deliverableUnits":100.0,"currencyType":null}],"strikePrice":7265.0,"expirationDate":"2027-01-04T21:00:00.000+00:00","daysToExpiration":3,"expirationType":"W","lastTradingDay":1799110800000,"multiplier":100.0,"settlementType":"P","deliverableNote":"100 $SPX(Cash)","percentChange":-28.04,"markChange":-9.45,"markPercentChange":-29.44,"intrinsicValue":0.61,"extrinsicValue":22.49,"optionRoot":"SPXW","exerciseType":"E","high52Week":182.0,"low52Week":16.9,"breakEven":7287.65,"ssid":155545119,"nonStandard":false,"inTheMoney":true,"mini":false,"pennyPilot":false}]}},"putExpDateMap":{}}"#
+
+test "a recorded index chain decodes" {
+    let chain = parse_chain(RECORDED)?
+    assert chain.symbol == "$$SPX" && chain.truncated == .Some(false) && chain.underlying_price == .Some(7265.61)
+    assert chain.contracts.len() == 1
+    let o = chain.contracts[0].clone()
+    assert OptionSymbol.parse(o.symbol)?.root == "SPXW" && o.strike == dec("7265.0")?
+    assert o.last == .Some(23.1) && o.mark == .Some(22.65) && o.volume == .Some(1724.0)
+    assert o.non_standard == .Some(false) && o.in_the_money == .Some(true)
 }

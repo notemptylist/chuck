@@ -171,6 +171,7 @@ priv fn chain(mut client: chuck.Client, args: [str])
     for o in found.contracts {
         std.sys.Stdio.write_out("${o.symbol}  bid ${show(o.bid)}  ask ${show(o.ask)}  volatility ${show(o.volatility)}  delta ${show(o.delta)}  open interest ${show(o.open_interest)}\n")?
     }
+    if found.truncated == .Some(true) { std.sys.Stdio.eprintln("schwab left some contracts out") }
     std.sys.Stdio.eprintln("${found.contracts.len()} contracts. schwab said ${found.status ?? "nothing about the request"}")
 }
 
