@@ -77,7 +77,7 @@ Package {
     entry: "app.main"
     toolchain: "0.0.30"
     deps: [
-        Dep { name: "chuck", source: .Git { url: "https://github.com/notemptylist/chuck.git", tag: "v0.5.1" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "chuck", source: .Git { url: "https://github.com/notemptylist/chuck.git", tag: "v0.5.2" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "http", source: .Git { url: "https://github.com/anomalyco/blood.git", rev: "942f98872737b49d7d35b4d5e4c5cbd0efe996b6", path: "pkg/http" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "tls.awslc", source: .Git { url: "https://github.com/anomalyco/blood.git", rev: "942f98872737b49d7d35b4d5e4c5cbd0efe996b6", path: "pkg/tls/awslc" }, caps: [.Fs, .Random], allow_ffi: true }
     ]
