@@ -7,6 +7,9 @@
 ///     blood run quotes_example.main -- history AAPL
 ///     blood run quotes_example.main -- history AAPL 5m
 ///     blood run quotes_example.main -- hours 2027-01-01
+///     blood run quotes_example.main -- expirations AAPL
+///     blood run quotes_example.main -- chain AAPL 2027-01-15
+///     blood run quotes_example.main -- chain AAPL 2027-01-15 put
 ///     blood run quotes_example.main -- orders
 ///     blood run quotes_example.main -- open
 ///     blood run quotes_example.main -- fills 365
@@ -17,6 +20,9 @@
 /// `history` covers the last 30 days. the widths are 1m, 5m, 10m, 15m, 30m, day, week and month.
 ///
 /// `hours` shows when stocks and options trade, today unless you give a date.
+///
+/// `expirations` lists the days on which options expire, and `chain` the contracts of one such day, at
+/// the strikes around the current price.
 ///
 /// `open` lists the orders of every account that may still trade, entered in the last 59 days.
 ///
@@ -134,6 +140,38 @@ priv fn hours(mut client: chuck.Client, args: [str])
             std.sys.Stdio.write_out("  ${session_name(s.kind)}  ${std.time.format_rfc3339(s.start)} to ${std.time.format_rfc3339(s.end)}\n")?
         }
     }
+}
+
+/// prints the days on which options of a symbol expire.
+priv fn expirations(mut client: chuck.Client, args: [str])
+    needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { Usage, chuck.Error, std.sys.IoError } {
+    if args.len != 1 { fail Usage { message: "usage: expirations SYMBOL" } }
+    for e in client.option_expirations(args[0])? {
+        let left = if e.days_left is .Some(n) { "$n" } else { "?" }
+        std.sys.Stdio.write_out("${std.time.format_date(e.date)}  in $left days  type ${e.kind ?? "?"}  ${std.text.join(e.roots, " ")}\n")?
+    }
+}
+
+/// prints the contracts around the current price that expire on one day.
+priv fn chain(mut client: chuck.Client, args: [str])
+    needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { Usage, chuck.Error, std.sys.IoError } {
+    if args.len != 2 && args.len != 3 { fail Usage { message: "usage: chain SYMBOL YYYY-MM-DD [call|put]" } }
+    let date = std.time.parse_date(args[1]) catch { _ => fail Usage { message: "bad date: ${args[1]}" } }
+    let right: Option<chuck.Right> = .None
+    if args.len == 3 {
+        right = match args[2] {
+            "call" => .Some(.Call),
+            "put" => .Some(.Put),
+            _ => fail Usage { message: "say call or put" },
+        }
+    }
+    let filter = chuck.ChainFilter { right, from: .Some(date), to: .Some(date), strike_count: .Some(10) }
+    let found = client.option_chain(args[0], filter)?
+    std.sys.Stdio.eprintln("${found.symbol} at ${show(found.underlying_price)}")
+    for o in found.contracts {
+        std.sys.Stdio.write_out("${o.symbol}  bid ${show(o.bid)}  ask ${show(o.ask)}  volatility ${show(o.volatility)}  delta ${show(o.delta)}  open interest ${show(o.open_interest)}\n")?
+    }
+    std.sys.Stdio.eprintln("${found.contracts.len()} contracts. schwab said ${found.status ?? "nothing about the request"}")
 }
 
 /// the hash of the first linked account.
@@ -304,7 +342,7 @@ priv fn probe(mut client: chuck.Client, args: [str])
 priv fn run(args: [str])
     needs { http.Client, http.HostLookup, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots, tls.Tls }
     fails { Usage, chuck.Error, std.sys.IoError, std.Malformed } {
-    if args.len == 0 { fail Usage { message: "usage: login | SYMBOL... | watch SYMBOL... | history SYMBOL [WIDTH] | hours [DATE] | orders | open | fills [DAYS] | find buy|sell COUNT SYMBOL | preview buy|sell COUNT SYMBOL PRICE | probe SYMBOL LOW HIGH" } }
+    if args.len == 0 { fail Usage { message: "usage: login | SYMBOL... | watch SYMBOL... | history SYMBOL [WIDTH] | hours [DATE] | expirations SYMBOL | chain SYMBOL DATE [call|put] | orders | open | fills [DAYS] | find buy|sell COUNT SYMBOL | preview buy|sell COUNT SYMBOL PRICE | probe SYMBOL LOW HIGH" } }
     let config = load_config()?
     if args[0] == "login" {
         std.sys.Stdio.eprintln("open this page and approve the app:\n\n${chuck.authorize_url(config)}\n")
@@ -317,6 +355,8 @@ priv fn run(args: [str])
     if args[0] == "watch" { return watch(mut client, args[1..args.len])? }
     if args[0] == "history" { return history(mut client, args[1..args.len])? }
     if args[0] == "hours" { return hours(mut client, args[1..args.len])? }
+    if args[0] == "expirations" { return expirations(mut client, args[1..args.len])? }
+    if args[0] == "chain" { return chain(mut client, args[1..args.len])? }
     if args[0] == "orders" { return list_orders(mut client)? }
     if args[0] == "open" { return open_orders(mut client)? }
     if args[0] == "fills" { return fills(mut client, args[1..args.len])? }
@@ -352,6 +392,7 @@ priv fn report(args: [str]) -> Option<str>
         chuck.Error.SymbolLimit { service, message } => .Some("too many symbols for $service: $message"),
         chuck.Error.Stream { service, code, message } => .Some("the stream refused $service ($code): $message"),
         chuck.Error.BadOrder(why) => .Some("bad order: $why"),
+        chuck.Error.BadSymbol(why) => .Some("bad option symbol: $why"),
         chuck.Error.OrderUncertain(why) => .Some("the order may or may not have gone through: $why"),
         chuck.Error.Network(why) => .Some("network: $why"),
         chuck.Error.BadReply(why) => .Some("unexpected reply: $why"),

@@ -1,0 +1,302 @@
+namespace chuck
+
+@derive(Copy, std.Eq, std.Show)
+pub enum Right { Call, Put }
+
+/// what an option's symbol says about it. schwab writes `AAPL  240517P00190000` for the AAPL put at
+/// 190 that expires on 2024-05-17.
+@derive(std.Eq, std.Show)
+pub struct OptionSymbol {
+    /// usually the stock's symbol. it can differ, such as `SPXW` for weekly options on `$SPX`, or
+    /// `AAPL1` for contracts that changed in a split or merger.
+    pub root: str,
+    pub expires: std.time.Date,
+    pub right: Right,
+    pub strike: decimal.Decimal,
+}
+
+priv const SYMBOL_LEN: u64 = 21
+
+priv fn is_root(s: str) -> bool {
+    if s.is_empty() || s.len() > 6 { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if !((b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')) { return false }
+    }
+    true
+}
+
+/// a number made of digits alone. the standard parser also takes a plus sign.
+priv fn digits(s: str) -> u64 fails { std.Malformed, std.Overflow } {
+    if s.starts_with("+") { fail std.Malformed { at: 0 } }
+    std.num.parse_u64(s)?
+}
+
+priv fn read_symbol(s: str) -> OptionSymbol
+    fails { std.Malformed, std.Overflow, decimal.InvalidScale } {
+    if s.len() != SYMBOL_LEN { fail std.Malformed { at: 0 } }
+    // the cuts below need every character to be one byte.
+    for i in 0..s.len() { if s.byte(i) >= 128 { fail std.Malformed { at: i } } }
+    let root = s[0..6].clone()
+    while root.ends_with(" ") { root = root[0..root.len() - 1].clone() }
+    if !is_root(root) { fail std.Malformed { at: 0 } }
+    let date = s[6..12]
+    let _ = digits(date)?
+    let right: Right = match s[12..13] {
+        "C" => .Call,
+        "P" => .Put,
+        _ => fail std.Malformed { at: 12 },
+    }
+    let thousandths = digits(s[13..21])?
+    if thousandths == 0 { fail std.Malformed { at: 13 } }
+    OptionSymbol {
+        root,
+        expires: std.time.parse_date("20${date[0..2]}-${date[2..4]}-${date[4..6]}")?,
+        right,
+        strike: decimal.Decimal.from_u64_scale(thousandths, 3)?.normalize(),
+    }
+}
+
+/// reads schwab's 21 character form. fails `BadSymbol` for anything else.
+pub fn OptionSymbol.parse(s: str) -> OptionSymbol fails { Error } {
+    read_symbol(s) catch { _ => fail .BadSymbol("$s: not an option symbol") }
+}
+
+/// the 21 character form that [[Leg]] takes. fails `BadSymbol` if a part does not fit.
+///
+/// it does not check that such a contract exists. symbols from [[Client.option_chain]] do.
+pub fn OptionSymbol.symbol(o: OptionSymbol) -> str fails { Error } {
+    if !is_root(o.root) { fail .BadSymbol("${o.root}: not the root of an option symbol") }
+    if o.expires.year < 2000 || o.expires.year > 2099 { fail .BadSymbol("the year must be from 2000 to 2099") }
+    let scaled = decimal.Decimal.checked_mul(o.strike, decimal.Decimal.ONE_THOUSAND) catch {
+        _ => fail .BadSymbol("${o.strike}: the strike is too large"),
+    }
+    if !scaled.is_positive() || !scaled.is_integer() || scaled > decimal.Decimal.from_u64(99_999_999) {
+        fail .BadSymbol("${o.strike}: a strike is above zero, below 100000, and has at most three decimals")
+    }
+    let thousandths = scaled.to_u64_trunc() catch { _ => fail .BadSymbol("${o.strike}: the strike is too large") }
+    let out = ""
+    std.text.push_pad_end(mut out, o.root, 6, std.text.Char(' '))
+    out.push(std.time.format_date(o.expires).replace("-", "")[2..8])
+    out.push(match o.right { .Call => "C", .Put => "P" })
+    std.text.push_u64_pad_start(mut out, thousandths, 8, std.text.Char('0'))
+    out
+}
+
+/// a day on which options of a symbol expire.
+@derive(std.Eq, std.Show)
+pub struct Expiration {
+    pub date: std.time.Date,
+    pub days_left: Option<i64>,
+    /// schwab's letter, such as `W` for weekly or `S` for the usual monthly ones.
+    pub kind: Option<str>,
+    /// `A` if the closing value is set in the morning, `P` if in the afternoon.
+    pub settlement: Option<str>,
+    pub standard: Option<bool>,
+    /// what the symbols of these contracts start with. there can be several, as for `$SPX`.
+    pub roots: Vec<str>,
+}
+
+priv fn parse_expirations(text: str) -> Vec<Expiration> fails { std.json.Bad, std.Malformed } {
+    let out: Vec<Expiration> = []
+    let list = std.json.Cursor.new(text).field("expirationList")?
+    while list.next_elem()? is .Some(e) {
+        // schwab's guide calls it `expiration`, and other clients report `expirationDate`.
+        let date = e.opt_str("expirationDate")? ?? e.field("expiration")?.as_str()?
+        let roots: Vec<str> = []
+        if e.opt_str("optionRoots")? is .Some(all) {
+            for r in all.split(",") { if !r.trim().is_empty() { roots.push(r.trim().clone()) } }
+        }
+        out.push(Expiration {
+            date: std.time.parse_date(date)?,
+            days_left: e.opt_i64("daysToExpiration")?,
+            kind: e.opt_str("expirationType")?,
+            settlement: e.opt_str("settlementType")?,
+            standard: e.opt_bool("standard")?,
+            roots,
+        })
+    }
+    out
+}
+
+/// the days on which options of a stock or index expire.
+pub fn Client.option_expirations(mut c: Client, symbol: str) -> Vec<Expiration>
+    needs { http.Client, std.sys.Clock, std.sys.Fs } fails { Error } {
+    let text = c.get_raw("/marketdata/v1/expirationchain?symbol=${encoded(symbol)}")?
+    parse_expirations(text) catch {
+        std.Malformed { .. } => fail .BadReply("expirations: one has a bad date"),
+        e => fail .BadReply("expirations: ${e.format()}"),
+    }
+}
+
+/// which contracts to ask for. everything left out means all of them.
+@derive(std.Eq, std.Show)
+pub struct ChainFilter {
+    pub right: Option<Right> = .None,
+    /// the first day of expiration to include.
+    pub from: Option<std.time.Date> = .None,
+    /// the last day of expiration to include.
+    pub to: Option<std.time.Date> = .None,
+    pub strike: Option<decimal.Decimal> = .None,
+    /// how many strikes to include around the current price.
+    pub strike_count: Option<u64> = .None,
+}
+
+priv fn ChainFilter.query(f: ChainFilter) -> str {
+    let out = ""
+    if f.right is .Some(r) { out.push(match r { .Call => "&contractType=CALL", .Put => "&contractType=PUT" }) }
+    if f.from is .Some(d) { out.push("&fromDate=${std.time.format_date(d)}") }
+    if f.to is .Some(d) { out.push("&toDate=${std.time.format_date(d)}") }
+    if f.strike is .Some(s) { out.push("&strike=$s") }
+    if f.strike_count is .Some(n) { out.push("&strikeCount=$n") }
+    out
+}
+
+/// one option and its latest prices. a number schwab leaves out or cannot work out is `None`.
+@derive(std.Eq, std.Show)
+pub struct OptionContract {
+    /// what to order it by, in a [[Leg]].
+    pub symbol: str,
+    pub right: Right,
+    pub expires: std.time.Date,
+    pub strike: decimal.Decimal,
+    /// prices are for one share. most contracts are for 100, which `multiplier` says.
+    pub bid: Option<f64>,
+    pub ask: Option<f64>,
+    pub last: Option<f64>,
+    pub mark: Option<f64>,
+    pub bid_size: Option<f64>,
+    pub ask_size: Option<f64>,
+    /// contracts traded today.
+    pub volume: Option<f64>,
+    pub open_interest: Option<f64>,
+    /// implied volatility. `21.5` is 21.5 percent.
+    pub volatility: Option<f64>,
+    pub delta: Option<f64>,
+    pub gamma: Option<f64>,
+    pub theta: Option<f64>,
+    pub vega: Option<f64>,
+    pub rho: Option<f64>,
+    pub in_the_money: Option<bool>,
+    pub multiplier: Option<f64>,
+    /// true if it delivers something other than the usual shares, as after a split or merger.
+    pub non_standard: Option<bool>,
+    /// `A` if the closing value is set in the morning, `P` if in the afternoon.
+    pub settlement: Option<str>,
+    /// unix milliseconds.
+    pub quote_time: Option<i64>,
+    /// unix milliseconds.
+    pub trade_time: Option<i64>,
+    /// everything schwab said about it, including what has no field here.
+    pub json: str,
+}
+
+pub struct OptionChain {
+    pub symbol: str,
+    /// schwab's word for how the request went, such as `SUCCESS`.
+    pub status: Option<str>,
+    /// the price of the stock or index itself.
+    pub underlying_price: Option<f64>,
+    /// true when the prices are delayed.
+    pub delayed: Option<bool>,
+    /// calls first, then puts.
+    pub contracts: Vec<OptionContract>,
+}
+
+/// the field under the first of two names that is there. other clients disagree on which one schwab sends.
+priv fn either(c: std.json.Cursor, a: str, b: str) -> Option<std.json.Cursor> fails { std.json.Bad } {
+    if c.opt_field(a)? is .Some(v) { return .Some(v) }
+    c.opt_field(b)?
+}
+
+/// a number, unless it is one of the placeholders for "unknown": the text `NaN`, or -999.
+priv fn known(v: Option<std.json.Cursor>) -> Option<f64> fails { std.json.Bad } {
+    let .Some(x) = v else { return .None }
+    if x.kind()? is .Str { return .None }
+    let n = x.as_f64()?
+    if n == -999.0 { .None } else { .Some(n) }
+}
+
+priv fn parse_contract(c: std.json.Cursor) -> OptionContract
+    fails { std.json.Bad, std.Malformed, std.Overflow, decimal.InvalidScale } {
+    // the symbol is what gets ordered, so it decides what the contract is.
+    let symbol = c.field("symbol")?.as_str()?
+    let parts = read_symbol(symbol)?
+    let in_the_money: Option<bool> = .None
+    if either(c, "inTheMoney", "isInTheMoney")? is .Some(v) { in_the_money = .Some(v.as_bool()?) }
+    let non_standard: Option<bool> = .None
+    if either(c, "nonStandard", "isNonStandard")? is .Some(v) { non_standard = .Some(v.as_bool()?) }
+    OptionContract {
+        symbol,
+        right: parts.right,
+        expires: parts.expires,
+        strike: parts.strike,
+        bid: known(either(c, "bid", "bidPrice")?)?,
+        ask: known(either(c, "ask", "askPrice")?)?,
+        last: known(either(c, "last", "lastPrice")?)?,
+        mark: known(either(c, "mark", "markPrice")?)?,
+        bid_size: known(c.opt_field("bidSize")?)?,
+        ask_size: known(c.opt_field("askSize")?)?,
+        volume: known(c.opt_field("totalVolume")?)?,
+        open_interest: known(c.opt_field("openInterest")?)?,
+        volatility: known(c.opt_field("volatility")?)?,
+        delta: known(c.opt_field("delta")?)?,
+        gamma: known(c.opt_field("gamma")?)?,
+        theta: known(c.opt_field("theta")?)?,
+        vega: known(c.opt_field("vega")?)?,
+        rho: known(c.opt_field("rho")?)?,
+        in_the_money,
+        multiplier: known(c.opt_field("multiplier")?)?,
+        non_standard,
+        settlement: c.opt_str("settlementType")?,
+        quote_time: c.opt_i64("quoteTimeInLong")?,
+        trade_time: c.opt_i64("tradeTimeInLong")?,
+        json: std.text.from_utf8_slice(c.raw()?)?,
+    }
+}
+
+/// contracts come keyed by expiration, then by strike, with a list at each strike.
+priv fn parse_chain(text: str) -> OptionChain
+    fails { std.json.Bad, std.Malformed, std.Overflow, decimal.InvalidScale } {
+    let doc = std.json.Cursor.new(text)
+    let contracts: Vec<OptionContract> = []
+    let sides: u64 = 0
+    for name in ["callExpDateMap", "putExpDateMap"] {
+        let dates = doc.opt_field(name)? ?? continue
+        sides += 1
+        while dates.next_field()? is .Some(date) {
+            let strikes = date.value
+            while strikes.next_field()? is .Some(strike) {
+                let list = strike.value
+                while list.next_elem()? is .Some(c) { contracts.push(parse_contract(c)?) }
+            }
+        }
+    }
+    // so that an odd reply is not taken for a symbol without options.
+    if sides == 0 {
+        let calls = doc.field("callExpDateMap")?
+        let _ = calls.next_field()?
+    }
+    OptionChain {
+        symbol: doc.field("symbol")?.as_str()?,
+        status: doc.opt_str("status")?,
+        underlying_price: known(doc.opt_field("underlyingPrice")?)?,
+        delayed: doc.opt_bool("isDelayed")?,
+        contracts,
+    }
+}
+
+/// the options of a stock or index, such as `AAPL` or `$SPX`, with their prices and greeks.
+///
+/// a busy symbol has thousands of contracts, so narrow it with `filter`. [[Client.option_expirations]]
+/// says which days there are.
+pub fn Client.option_chain(mut c: Client, symbol: str, filter: ChainFilter = ChainFilter {}) -> OptionChain
+    needs { http.Client, std.sys.Clock, std.sys.Fs } fails { Error } {
+    let text = c.get_raw("/marketdata/v1/chains?symbol=${encoded(symbol)}&strategy=SINGLE${filter.query()}")?
+    parse_chain(text) catch {
+        std.Malformed { .. } | std.Overflow { .. } | decimal.InvalidScale { .. } => {
+            fail .BadReply("option chain: a contract has a symbol chuck cannot read")
+        },
+        e => fail .BadReply("option chain: ${e.format()}"),
+    }
+}
