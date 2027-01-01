@@ -16,6 +16,7 @@ blood run quotes_example.main -- watch AAPL MSFT
 blood run quotes_example.main -- history AAPL
 blood run quotes_example.main -- hours
 blood run quotes_example.main -- orders
+blood run quotes_example.main -- find buy 1 AAPL
 blood run quotes_example.main -- preview buy 1 AAPL 10.00
 ```
 
@@ -74,7 +75,8 @@ let until_canceled: chuck.NewOrder = .Single(chuck.Ticket { legs, pricing, lasts
 
 - Placing, replacing and cancelling send one request and never retry. A group is one request.
 - Replacing takes the whole new order and gives it a new id.
-- **`OrderUncertain` means the order may have gone through.** Look at `client.orders(...)` before sending anything again.
+- **`OrderUncertain` means the order may have gone through.** Look at `client.orders_like(hash, order, before)` before sending anything again, where `before` is the time just before you sent it. It lists recent orders for the same symbol, side and quantity, and leaves the decision to you.
+- **An empty list does not prove that nothing was placed.** The order may take a while to show up, so wait and ask again.
 - `place_order` returns no id when schwab gives none, as for some orders that fill at once.
 - Stocks, options, multi-leg spreads, trailing stops, closing orders, one-cancels-other, triggers and brackets are written. Trailing stop-limits are not.
 - Schwab accepted previews of trailing stops, closing orders, one-cancels-other and brackets. None has been placed for real. `probe AAPL LOW HIGH` in the example previews each kind.

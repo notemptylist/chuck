@@ -406,8 +406,8 @@ pub fn Client.preview_order(mut c: Client, hash: str, order: NewOrder) -> Previe
 /// does for some orders that fill at once. for a group, look the id up with [[Client.order]]: the
 /// orders inside it are in `children`.
 ///
-/// the request is sent once and never retried. on `OrderUncertain`, look at [[Client.orders]] before
-/// doing anything else.
+/// the request is sent once and never retried. on `OrderUncertain`, look at [[Client.orders_like]]
+/// before doing anything else.
 pub fn Client.place_order(mut c: Client, hash: str, order: NewOrder) -> Option<u64>
     needs { http.Client, std.sys.Clock, std.sys.Fs } fails { Error } {
     order.validate()?
@@ -423,7 +423,7 @@ pub fn Client.place_order(mut c: Client, hash: str, order: NewOrder) -> Option<u
 /// there is nothing left to replace.
 ///
 /// the request is sent once and never retried. on `OrderUncertain` either order may be the live one,
-/// so look at [[Client.orders]] before doing anything else.
+/// so look at the old one and at [[Client.orders_like]] before doing anything else.
 pub fn Client.replace_order(mut c: Client, hash: str, id: u64, order: NewOrder) -> Option<u64>
     needs { http.Client, std.sys.Clock, std.sys.Fs } fails { Error } {
     order.validate()?
@@ -499,4 +499,56 @@ pub fn Client.orders(mut c: Client, hash: str, from: std.time.Timestamp, to: std
 pub fn Client.order(mut c: Client, hash: str, id: u64) -> Order
     needs { http.Client, std.sys.Clock, std.sys.Fs } fails { Error } {
     get_json<Order>(mut c, "/trader/v1/accounts/${encoded(hash)}/orders/$id")?
+}
+
+priv const CLOCK_SLACK_NS: i64 = 60_000_000_000
+
+priv fn NewOrder.add_tickets(o: NewOrder, mut out: Vec<Ticket>) {
+    match o {
+        .Single(t) => out.push(t.clone()),
+        .OneCancelsOther(pair) => { for x in pair { x.add_tickets(mut out) } },
+        .Trigger { first, then } => {
+            out.push(first.clone())
+            for x in then { x.add_tickets(mut out) }
+        },
+    }
+}
+
+/// compares only buying with selling, since schwab may turn a `BUY` into a `BUY_TO_COVER`.
+priv fn OrderLeg.is_like(listed: OrderLeg, sent: Leg) -> bool {
+    listed.instruction.starts_with("BUY") == sent.side.wire_name().starts_with("BUY")
+        && std.text.eq_ignore_ascii_case(listed.instrument.symbol, sent.symbol)
+        && listed.quantity == decimal.Decimal.from_i64(sent.quantity.to_i64())
+}
+
+/// whether this order, or one inside it, trades what one of `tickets` does.
+priv fn Order.is_like(o: Order, tickets: Vec<Ticket>) -> bool {
+    for t in tickets {
+        if t.legs.len() != o.legs.len() { continue }
+        let missing = t.legs.filter { sent => !o.legs.any { l => l.is_like(sent) } }
+        let extra = o.legs.filter { l => !t.legs.any { sent => l.is_like(sent) } }
+        if missing.is_empty() && extra.is_empty() { return true }
+    }
+    for child in o.children { if child.is_like(tickets) { return true } }
+    false
+}
+
+/// orders that may be `order`, entered since `since`. for use after `OrderUncertain`, with the time
+/// just before the order was sent. this only reads.
+///
+/// it matches the symbol, buying or selling, and the quantity, and for a group any order in it. the
+/// price, type and duration are for you to compare. orders of every status are listed, and some may
+/// be ones you sent earlier.
+///
+/// **an empty list does not prove that nothing was placed.** the order may take a while to show up, so
+/// wait and ask again. after an uncertain replace, look at the old order too.
+pub fn Client.orders_like(mut c: Client, hash: str, order: NewOrder, since: std.time.Timestamp) -> Vec<Order>
+    needs { http.Client, std.sys.Clock, std.sys.Fs } fails { Error } {
+    order.validate()?
+    let tickets: Vec<Ticket> = []
+    order.add_tickets(mut tickets)
+    // our clock and schwab's may differ.
+    let from = std.time.Timestamp { ns: since.ns - CLOCK_SLACK_NS }
+    let to = std.time.Timestamp { ns: std.sys.Clock.wall().ns + CLOCK_SLACK_NS }
+    c.orders(hash, from, to)?.filter { o => o.is_like(tickets) }
 }

@@ -32,7 +32,7 @@ pub enum Error {
     /// the order is malformed. nothing was sent.
     BadOrder(str),
     /// no clear answer came back, so the order may or may not have gone through. never just send it
-    /// again: look at [[Client.orders]] first.
+    /// again: look at [[Client.orders_like]] first, or at [[Client.order]] after a cancel.
     OrderUncertain(str),
     /// the request got no complete answer.
     Network(str),
